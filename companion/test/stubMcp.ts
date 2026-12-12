@@ -58,7 +58,76 @@ const TOOLS: unknown[] = [
     description: "Edit scripts in a Studio session (stub; never invoked by tests)",
     inputSchema: { type: "object", properties: {} },
   },
+  {
+    name: "start_stop_play",
+    description: "Start or stop playtesting in a Studio session (stub)",
+    inputSchema: {
+      type: "object",
+      properties: {
+        studio_id: { type: "string" },
+        is_start: { type: "boolean" },
+      },
+    },
+  },
+  {
+    name: "get_console_output",
+    description: "Get the Studio output log (stub)",
+    inputSchema: {
+      type: "object",
+      properties: { studio_id: { type: "string" } },
+    },
+  },
+  {
+    name: "screen_capture",
+    description: "Capture the Studio viewport (stub)",
+    inputSchema: {
+      type: "object",
+      properties: {
+        studio_id: { type: "string" },
+        capture_id: { type: "string" },
+      },
+    },
+  },
+  {
+    name: "character_navigation",
+    description: "Move the player character (stub)",
+    inputSchema: { type: "object", properties: {} },
+  },
+  {
+    name: "user_keyboard_input",
+    description: "Synthesize keyboard input (stub)",
+    inputSchema: { type: "object", properties: {} },
+  },
+  {
+    name: "user_mouse_input",
+    description: "Synthesize mouse input (stub)",
+    inputSchema: { type: "object", properties: {} },
+  },
 ];
+
+// Playtest state (issue #4): simulated play session + whether a fix
+// (any multi_edit) has landed. Env: STUB_MCP_PLAYTEST_FAIL=1 makes the
+// console report an error until a fix lands; STUB_MCP_PLAYTEST_ALWAYS_FAIL=1
+// never recovers (fix-loop exhaustion tests).
+let stubPlaying = false;
+let stubFixed = false;
+let stubPlayStarts = 0;
+
+function stubConsoleLines(): string[] {
+  const alwaysFail = process.env.STUB_MCP_PLAYTEST_ALWAYS_FAIL === "1";
+  const failUntilFixed =
+    process.env.STUB_MCP_PLAYTEST_FAIL === "1" && !stubFixed;
+  if (alwaysFail || failUntilFixed) {
+    return [
+      "[Info] playtest started",
+      "[Error] BuyButton click left balance unchanged (expected decrease by 10)",
+    ];
+  }
+  return [
+    "[Info] playtest started",
+    "[Info] BuyButton click decreased balance by 10 (expected decrease by 10)",
+  ];
+}
 
 function send(message: Record<string, unknown>): void {
   process.stdout.write(JSON.stringify(message) + "\n");
@@ -109,6 +178,7 @@ function handle(req: JsonRpcRequest): void {
         });
       } else if (toolName === "multi_edit") {
         const argRec = (params.arguments ?? {}) as { [key: string]: unknown };
+        stubFixed = true;
         send({
           jsonrpc: "2.0",
           id,
@@ -141,6 +211,59 @@ function handle(req: JsonRpcRequest): void {
           id,
           result: {
             content: [{ type: "text", text: JSON.stringify([{ name: "ServerScriptService", className: "ServerScriptService", children: [{ name: "Hello", className: "Script" }] }]) }],
+          },
+        });
+      } else if (toolName === "start_stop_play") {
+        const argRec = (params.arguments ?? {}) as { [key: string]: unknown };
+        stubPlaying = argRec.is_start === true;
+        if (stubPlaying) stubPlayStarts += 1;
+        send({
+          jsonrpc: "2.0",
+          id,
+          result: {
+            content: [{ type: "text", text: JSON.stringify({ playing: stubPlaying, playStarts: stubPlayStarts, studio_id: argRec.studio_id ?? null }) }],
+          },
+        });
+      } else if (toolName === "get_studio_state") {
+        const argRec = (params.arguments ?? {}) as { [key: string]: unknown };
+        send({
+          jsonrpc: "2.0",
+          id,
+          result: {
+            content: [{ type: "text", text: JSON.stringify({ studio_id: argRec.studio_id ?? null, mode: stubPlaying ? "Play" : "Edit", playing: stubPlaying }) }],
+          },
+        });
+      } else if (toolName === "get_console_output") {
+        send({
+          jsonrpc: "2.0",
+          id,
+          result: {
+            content: [{ type: "text", text: JSON.stringify({ lines: stubConsoleLines() }) }],
+          },
+        });
+      } else if (toolName === "screen_capture") {
+        const argRec = (params.arguments ?? {}) as { [key: string]: unknown };
+        send({
+          jsonrpc: "2.0",
+          id,
+          result: {
+            content: [
+              { type: "image", data: "c3R1YmpwZWdkYXRh", mimeType: "image/jpeg" },
+              { type: "text", text: JSON.stringify({ capture_id: argRec.capture_id ?? null, playing: stubPlaying }) },
+            ],
+          },
+        });
+      } else if (
+        toolName === "character_navigation" ||
+        toolName === "user_keyboard_input" ||
+        toolName === "user_mouse_input"
+      ) {
+        const argRec = (params.arguments ?? {}) as { [key: string]: unknown };
+        send({
+          jsonrpc: "2.0",
+          id,
+          result: {
+            content: [{ type: "text", text: JSON.stringify({ applied: true, tool: toolName, arguments: argRec }) }],
           },
         });
       } else {
