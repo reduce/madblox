@@ -1,0 +1,23 @@
+{
+  "name": "madblox-companion",
+  "version": "0.1.0",
+  "private": true,
+  "description": "madblox desktop companion: brokers the official Roblox Studio MCP server (stdio) to loopback HTTP. List/pick/diagnose slice only - no chat, no writes, no publish.",
+  "main": "dist/src/main.js",
+  "scripts": {
+    "build": "tsc -p tsconfig.json",
+    "typecheck": "tsc --noEmit",
+    "test": "npm run build && node --test dist/test/",
+    "start": "npm run build && electron .",
+    "start:headless": "npm run build && node dist/src/cli.js"
+  },
+  "license": "MIT",
+  "dependencies": {
+    "@modelcontextprotocol/sdk": "^1.32.2"
+  },
+  "devDependencies": {
+    "@types/node": "^26.6.12",
+    "electron": "^45.7.0",
+    "typescript": "^7.0.2"
+  }
+}

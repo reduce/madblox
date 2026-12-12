@@ -1,0 +1,46 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <meta
+      http-equiv="Content-Security-Policy"
+      content="default-src 'self'; script-src 'self'; style-src 'self'"
+    />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <title>madblox companion</title>
+    <link rel="stylesheet" href="./style.css" />
+  </head>
+  <body>
+    <main>
+      <h1>madblox companion</h1>
+      <p class="scope">
+        Studio MCP broker — list / pick / diagnose only. No chat, no edits, no
+        publish in this slice.
+      </p>
+
+      <section aria-labelledby="diagnostics-heading">
+        <h2 id="diagnostics-heading">Diagnostics</h2>
+        <p id="bridge-status" class="bridge-status">Connecting to broker…</p>
+        <ul id="diagnostics" class="diagnostics"></ul>
+      </section>
+
+      <section aria-labelledby="sessions-heading">
+        <h2 id="sessions-heading">Studio session</h2>
+        <label for="session-picker">Open Studio session (studio_id)</label>
+        <div class="row">
+          <select id="session-picker" disabled>
+            <option value="">No sessions reported yet — refresh</option>
+          </select>
+          <button id="refresh-button" type="button">Refresh</button>
+        </div>
+        <p id="selection-status" class="selection-status"></p>
+      </section>
+
+      <section aria-labelledby="tools-heading">
+        <h2 id="tools-heading">Studio MCP tools</h2>
+        <ul id="tools" class="tools"></ul>
+      </section>
+    </main>
+    <script src="./app.js"></script>
+  </body>
+</html>
