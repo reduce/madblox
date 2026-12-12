@@ -9,6 +9,15 @@ selection context, and approval modes** on top of the #2 broker. Writes
 exist only behind classification + the approval gate (below); there is
 still no publish endpoint owned by madblox, and no credential handling.
 
+**Issue #4 adds the in-companion playtest loop:** gated play-session
+start/stop for a selected `studio_id`, screenshot+console evidence
+capture attached to the session (and usable as agent context), and a
+bounded headless fix loop (run → capture → evaluate → one approved
+fix iteration → re-run; cap default 5, `EXHAUSTED` ≠ `ERROR`). See
+"Playtest loop (issue #4)" below. Play/input tools stay write-class
+and screenshot/console tools read-class, per the existing
+classification table.
+
 ## Run
 
 ```bash
@@ -95,6 +104,25 @@ missing binary.
   calls only) → provider proposes calls → gate per call → executor →
   per-step result + diff summary (old/new text lines where the call
   carries them). GUI-free and unit-tested.
+- **Playtest session control** (`src/playtest/session.ts`): gated
+  `start_stop_play` start/stop per `studio_id` through the shared
+  approval gate (never a forked gate), plus read-class evidence
+  capture (`get_console_output` + `screen_capture`) recorded as
+  structured evidence on the session. Unknown studio ids are
+  refused with an `UNKNOWN_STUDIO_ID` diagnostic before the gate
+  or executor is touched.
+- **Bounded fix loop** (`src/playtest/fixLoop.ts`): per run —
+  start → capture → stop → evaluate → (on FAIL) one fix iteration
+  via the existing `runChatTurn` seam → re-run. Cap counts fix
+  attempts (default 5 per `loops/playtest-fix-loop.yaml`).
+  Verdicts: `PASS`, `EXHAUSTED` (cap spent, all runs failed),
+  `ERROR` (harness failure, aborts immediately), `STOPPED` (fix
+  iteration applied nothing — denied/provider/no-op).
+- **Playtest HTTP** (in `src/httpServer.ts`): `POST /playtest/start`
+  `{studioId}`, `POST /playtest/stop` `{sessionId}`,
+  `GET /playtest/status?sessionId=`, `POST /playtest/evidence`
+  `{sessionId}`. Loopback-only like every other route; denials
+  `403`, unknown studio/session `404`, harness failures `502`.
 
 ## Tool classification (official Studio MCP taxonomy, research §4.1)
 
@@ -137,13 +165,81 @@ the main process gate callback (timeout or window-close = deny). The
 renderer/main are typechecked; launching the window by eye was not done
 in this environment.
 
+## Playtest loop (issue #4)
+
+Official playtest surface (research §4.1; creator docs
+https://create.roblox.com/docs/studio/mcp — tool names and the
+per-call `studio_id` are documented there; argument schemas are
+not, see Guesses):
+
+| Tool | Class | Use in this slice |
+|---|---|---|
+| `start_stop_play` | write | Start/stop play for one `studio_id`; gated start/stop |
+| `character_navigation`, `user_keyboard_input`, `user_mouse_input` | write | Scenario input tools (already write-class; available to agents via gated `/tools/call` and chat turns) |
+| `get_console_output` | read | Console evidence lines |
+| `screen_capture` | read | Screenshot evidence (image data + caption) |
+
+No new classification was needed: the #3 table already classes
+play/input as write and screenshot/console as read/observe; this
+slice exercises exactly that split (tests pin it). Unknown tools
+still default to write.
+
+**Session API** (`src/playtest/session.ts`, `PlaytestController`):
+`start({studioId, scenario})` (idempotent-stop semantics on stop;
+one running session per studio), `captureEvidence(sessionId)` —
+structured evidence `{consoleLines, consoleResult,
+screenshotResult, screenshotSummary, text}` attached to the
+session record — and `stop(sessionId)`. Evidence reaches an agent
+as prompt context via `evidenceToContextText(evidence)` (the loop
+prepends it to the fix prompt; `chatTurn.ts` is unchanged).
+
+**Fix-loop contract** (`src/playtest/fixLoop.ts`,
+`runPlaytestFixLoop`): each run starts play (gated), captures
+evidence, stops play (gated, so fixes land in Edit mode),
+evaluates, and on FAIL runs one fix iteration through
+`runChatTurn` (provider proposes → shared gate → executor), then
+re-runs the same scenario. `maxFixIterations` (default **5**)
+counts fix attempts — worst case is cap+1 runs. Verdicts:
+`PASS` / `EXHAUSTED` (cap spent; all iteration evidence returned) /
+`ERROR` (harness failure: start/capture/stop/executor/unknown
+studio — aborts immediately, distinct from `EXHAUSTED`) /
+`STOPPED` (fix turn applied nothing). In `read_only` mode the
+loop cannot start a playtest at all (start is write-class), so it
+ends `ERROR` with the gate diagnostic — diagnose-and-report in
+read-only is not reachable through play; use read tools instead.
+The default evaluator is a documented heuristic (pass iff console
+lines were captured and none report an error/exception); inject
+`evaluate` for real criteria (expected balance/state).
+
+**HTTP**: `POST /playtest/start` `{studioId}` (falls back to the
+selected session), `POST /playtest/stop` `{sessionId}`,
+`GET /playtest/status?sessionId=`, `POST /playtest/evidence`
+`{sessionId, captureId?, iteration?}` — all loopback-only, same
+shared gate. The handle returned by `startBrokerHttpServer` also
+exposes the controller (`http.playtest`) for embedders.
+
+**Guesses (unverified against live Studio):** argument shapes
+`start_stop_play {studio_id, is_start}` and
+`screen_capture {studio_id, capture_id}` come from secondary dumps
+of the real server's `tools/list` schemas (official docs publish
+names/descriptions and the `studio_id` rule, not schemas) and are
+mirrored by the stub. Confirm against the live helper's
+`tools/list` when Studio is available; the fix is localised to
+`src/playtest/session.ts`. Result-envelope parsing (console lines,
+screenshot summary) is deliberately tolerant of text/JSON/image
+content shapes.
+
 ## Test fixture
 
 `test/stubMcp.ts` is a newline-delimited JSON-RPC MCP server on stdio that
 the tests spawn as a stand-in for `StudioMCP`. Env controls:
 `STUB_MCP_SESSIONS` (JSON array for `list_roblox_studios`, default two stub
 sessions), `STUB_MCP_MODE=exit` (die immediately, like a broken/stale
-helper).
+helper), `STUB_MCP_PLAYTEST_FAIL=1` (console reports a playtest error
+until a `multi_edit` lands), `STUB_MCP_PLAYTEST_ALWAYS_FAIL=1` (never
+recovers — fix-loop exhaustion tests). Playtest tools
+(`start_stop_play`, `get_console_output`, `screen_capture`,
+`character_navigation`, input tools) are in its `tools/list`.
 
 ## Stack decision log
 
@@ -216,9 +312,19 @@ Issue #3 additions (2026-12-11):
     for script-looking refs) through the same executor; a failed read
     degrades to a diagnostic, never a write.
 
+Issue #4 additions (2026-12-11):
+
+13. **Playtest reuses the gate and the chat seam; it forks neither.**
+    Start/stop are ordinary write-class `start_stop_play` calls
+    through the shared `ApprovalGate`; evidence is recorded on the
+    playtest session and reaches the provider as prompt text;
+    fixes run through `runChatTurn`. Verdicts `PASS` / `EXHAUSTED`
+    / `ERROR` / `STOPPED` are distinct so cap exhaustion can never
+    masquerade as (or hide) a harness failure.
+
 ## Proven vs blocked
 
-**Proven** (`npm test`, 16/16, `node:test` vs the stub fixture; 7 from #2 + 9 new):
+**Proven** (`npm test`, 23/23, `node:test` vs the stub fixture; 7 from #2 + 9 from #3 + 7 new from #4):
 
 - Broker spawns a stdio MCP server, handshakes, and lists tools
   (`list_roblox_studios`, `get_studio_state`, `multi_edit` passthrough).
@@ -252,6 +358,20 @@ Issue #3 additions (2026-12-11):
   diagnostic); OpenAI-compatible `/models` probe via fake fetch —
   no-key local mode sends no `Authorization` header; spawn
   `proposeTurn` parsing via an injected runner.
+- Playtest session control vs the stub: `start_stop_play` →
+  `get_console_output` + `screen_capture` evidence (console lines,
+  image payload, prompt-ready text attached to the session) →
+  stop; `read_only` denies start (`TOOL_WRITE_DENIED_READ_ONLY`,
+  executor untouched); unknown `studio_id` →
+  `UNKNOWN_STUDIO_ID` before gate/executor.
+- Bounded fix loop vs the stub: failing console → one approved
+  `multi_edit` fix iteration (evidence in the fix prompt) →
+  passing re-test (`PASS`, 1 fix used); always-failing console
+  with cap 2 → `EXHAUSTED` (≠ `ERROR`), 2 fixes used, 3 runs,
+  `PLAYTEST_FIX_LOOP_EXHAUSTED` diagnostic.
+- HTTP playtest endpoints: start → evidence → status → stop in
+  `full_auto`; unknown studio `404 UNKNOWN_STUDIO_ID`; `read_only`
+  start `403 TOOL_WRITE_DENIED_READ_ONLY`.
 
 **Blocked / not proven here:**
 
@@ -287,6 +407,13 @@ Issue #3 additions (2026-12-11):
   Issue #3's live demo criterion (prompt → approved change visible in
   a real place) stays open until Studio + a user-configured provider
   are exercised by eye (this PR uses `Refs #3`, not `Closes`).
+- **Live playtest demo is BLOCKED, not claimed.** Issue #4's
+  real-place criterion (prompt → playtest → screenshot/log → fix →
+  passing re-test by eye in Studio) needs Studio on this Mac
+  (absent; see above). The loop is stub-proven headlessly only;
+  the `is_start` / `capture_id` argument shapes remain guesses
+  (see "Playtest loop (issue #4)" → Guesses). This PR uses
+  `Refs #4`, not `Closes`.
 
 ## Safety
 

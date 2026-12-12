@@ -4,6 +4,7 @@ import type { Diagnostic } from "./diagnostics";
 import { ApprovalGate, type ApprovalCallback, type ApprovalMode } from "./approvals";
 import { summarizeDiff } from "./chatTurn";
 import { classifyTool } from "./toolClassification";
+import { PlaytestController } from "./playtest/session";
 
 type AnyRecord = { [key: string]: unknown };
 
@@ -22,6 +23,16 @@ type AnyRecord = { [key: string]: unknown };
  *   GET  /tools           { tools (with toolClass), approvalMode } or 503
  *   POST /tools/call      { name, arguments } gated+classified; 403 on deny
  *   POST /refresh         diagnostics + sessions + tools in one shot
+ *   POST /playtest/start  { studioId } gated start_stop_play (403 on deny, 404 unknown studio)
+ *   POST /playtest/stop   { sessionId } gated stop
+ *   GET  /playtest/status ?sessionId=  playtest session(s)
+ *   POST /playtest/evidence { sessionId } screenshot + console capture
+ *
+ * Playtest start/stop are write-class and go through the SAME
+ * approval gate as /tools/call (shared `gate`); evidence capture
+ * is read-class. Default controller is built from the broker +
+ * gate unless `options.playtest` supplies one (built over the
+ * same gate).
  *
  * Failures are JSON diagnostics with 4xx/5xx statuses — never hangs:
  * broker calls carry their own timeouts and every handler is guarded.
@@ -34,6 +45,8 @@ export interface BrokerHttpHandle {
   url: string;
   close(): Promise<void>;
   gate: ApprovalGate;
+  /** Playtest controller backing /playtest/* (shares `gate`). */
+  playtest: PlaytestController;
 }
 
 export interface BrokerHttpOptions {
@@ -44,6 +57,8 @@ export interface BrokerHttpOptions {
   approvalMode?: ApprovalMode;
   approvalCallback?: ApprovalCallback;
   approvalTimeoutMs?: number;
+  /** Custom playtest controller; must share the gate above. */
+  playtest?: PlaytestController;
 }
 
 const LOOPBACK_HOSTS: Record<string, true> = { "127.0.0.1": true, "::1": true, localhost: true };
@@ -105,6 +120,24 @@ export async function startBrokerHttpServer(
       ...(options.approvalCallback ? { approve: options.approvalCallback } : {}),
       ...(options.approvalTimeoutMs ? { timeoutMs: options.approvalTimeoutMs } : {}),
     });
+
+  const playtest =
+    options.playtest ??
+    new PlaytestController({
+      executor: (name, args) => broker.callTool(name, args),
+      gate,
+      listStudioIds: () => broker.registry.list().map((s) => s.studioId),
+    });
+
+  const sendPlaytestDiagnostic = (res: ServerResponse, diagnostic: Diagnostic): void => {
+    const status =
+      diagnostic.code === "UNKNOWN_STUDIO_ID" || diagnostic.code === "PLAYTEST_SESSION_NOT_FOUND"
+        ? 404
+        : diagnostic.code.startsWith("TOOL_")
+          ? 403
+          : 502;
+    sendErrorDiagnostic(res, status, diagnostic);
+  };
 
   const sessionsBody = () => ({
     sessions: broker.registry.list(),
@@ -246,11 +279,106 @@ export async function startBrokerHttpServer(
         return;
       }
 
+      if (method === "POST" && route === "/playtest/start") {
+        const body = await readJsonBody(req);
+        const rec = body !== null && typeof body === "object" ? (body as AnyRecord) : {};
+        const studioRaw = rec.studioId ?? rec.studio_id;
+        const studioId =
+          typeof studioRaw === "string" && studioRaw.length > 0
+            ? studioRaw
+            : (broker.registry.selectedId() ?? "");
+        const started = await playtest.start({
+          studioId,
+          ...(typeof rec.scenario === "string" ? { scenario: rec.scenario } : {}),
+        });
+        if (!started.ok || !started.session) {
+          sendPlaytestDiagnostic(res, started.diagnostic as Diagnostic);
+          return;
+        }
+        sendJson(res, 200, { session: started.session, diagnostics: started.session.diagnostics });
+        return;
+      }
+
+      if (method === "POST" && route === "/playtest/stop") {
+        const body = await readJsonBody(req);
+        const rec = body !== null && typeof body === "object" ? (body as AnyRecord) : {};
+        const sessionRaw = rec.sessionId ?? rec.session_id ?? rec.id;
+        if (typeof sessionRaw !== "string" || sessionRaw.length === 0) {
+          sendPlaytestDiagnostic(res, {
+            code: "PLAYTEST_SESSION_NOT_FOUND",
+            severity: "error",
+            message: "POST /playtest/stop requires a non-empty sessionId.",
+            hint: "GET /playtest/status lists session ids from POST /playtest/start responses.",
+          });
+          return;
+        }
+        const stopped = await playtest.stop(sessionRaw);
+        if (!stopped.ok || !stopped.session) {
+          sendPlaytestDiagnostic(res, stopped.diagnostic as Diagnostic);
+          return;
+        }
+        sendJson(res, 200, { session: stopped.session, diagnostics: stopped.session.diagnostics });
+        return;
+      }
+
+      if (method === "GET" && route === "/playtest/status") {
+        const sessionId = url.searchParams.get("sessionId");
+        if (sessionId) {
+          const session = playtest.getSession(sessionId);
+          if (!session) {
+            sendPlaytestDiagnostic(res, {
+              code: "PLAYTEST_SESSION_NOT_FOUND",
+              severity: "error",
+              message: `No playtest session "${sessionId}".`,
+              hint: "GET /playtest/status without a sessionId lists every playtest session.",
+            });
+            return;
+          }
+          sendJson(res, 200, { session, sessions: playtest.listSessions() });
+          return;
+        }
+        sendJson(res, 200, { session: null, sessions: playtest.listSessions() });
+        return;
+      }
+
+      if (method === "POST" && route === "/playtest/evidence") {
+        const body = await readJsonBody(req);
+        const rec = body !== null && typeof body === "object" ? (body as AnyRecord) : {};
+        const sessionRaw = rec.sessionId ?? rec.session_id ?? rec.id;
+        if (typeof sessionRaw !== "string" || sessionRaw.length === 0) {
+          sendPlaytestDiagnostic(res, {
+            code: "PLAYTEST_SESSION_NOT_FOUND",
+            severity: "error",
+            message: "POST /playtest/evidence requires a non-empty sessionId.",
+            hint: "Start a playtest first (POST /playtest/start), then capture evidence from its session id.",
+          });
+          return;
+        }
+        const captured = await playtest.captureEvidence(sessionRaw, {
+          ...(typeof rec.captureId === "string" ? { captureId: rec.captureId } : {}),
+          ...(typeof rec.capture_id === "string" ? { captureId: rec.capture_id } : {}),
+          ...(typeof rec.iteration === "number" ? { iteration: rec.iteration } : {}),
+        });
+        if (!captured.ok || !captured.evidence) {
+          const diagnostic =
+            captured.diagnostics.find((d) => d.code === "PLAYTEST_SESSION_NOT_FOUND") ??
+            (captured.diagnostics[captured.diagnostics.length - 1] as Diagnostic);
+          sendPlaytestDiagnostic(res, diagnostic);
+          return;
+        }
+        sendJson(res, 200, {
+          evidence: captured.evidence,
+          session: captured.session,
+          diagnostics: captured.diagnostics,
+        });
+        return;
+      }
+
       sendErrorDiagnostic(res, 404, {
         code: "NOT_FOUND",
         severity: "warn",
         message: `No route for ${method} ${route}.`,
-        hint: "Available: GET /health, GET /diagnostics, GET /sessions, POST /sessions/refresh, POST /sessions/select, GET /tools, POST /tools/call, POST /refresh.",
+        hint: "Available: GET /health, GET /diagnostics, GET /sessions, POST /sessions/refresh, POST /sessions/select, GET /tools, POST /tools/call, POST /refresh, POST /playtest/start, POST /playtest/stop, GET /playtest/status, POST /playtest/evidence.",
       });
     } catch (error) {
       if (error instanceof BrokerNotReadyError) {
@@ -281,6 +409,7 @@ export async function startBrokerHttpServer(
     port: address.port,
     url: `http://${host}:${address.port}`,
     gate,
+    playtest,
     close: () =>
       new Promise<void>((resolve, reject) => {
         server.close((error) => (error ? reject(error) : resolve()));
