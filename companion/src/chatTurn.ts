@@ -1,6 +1,8 @@
 import type { ApprovalGate } from "./approvals";
 import type { Diagnostic } from "./diagnostics";
 import type { AgentProvider, ProposedToolCall } from "./providers";
+import { routeSkillsForPrompt } from "./skills/index";
+import type { LoadedSkill } from "./skills/discovery";
 import { classifyTool, type ToolClass } from "./toolClassification";
 
 /**
@@ -152,6 +154,15 @@ export interface ChatTurnInput {
   executor: ToolExecutor;
   availableTools?: string[];
   studioId?: string;
+  /**
+   * Skills catalog for routing (issue #5). When supplied, the router
+   * selects the fewest relevant skills for the prompt and injects
+   * their bodies via `ProviderTurnInput.skillsText`. When omitted,
+   * no skills are injected (pre-#5 behaviour, unchanged).
+   */
+  availableSkills?: LoadedSkill[];
+  /** Router cap. Default 2. */
+  maxSkills?: number;
 }
 
 export interface ChatTurnResult {
@@ -159,8 +170,9 @@ export interface ChatTurnResult {
   context: SelectionContext;
   steps: ChatTurnStep[];
   diagnostics: Diagnostic[];
+  /** Router-selected skill names for this turn ([] when routing off/none matched). */
+  selectedSkills: string[];
 }
-
 /**
  * Run one chat turn end-to-end. Provider failures become a
  * PROVIDER_TURN_FAILED diagnostic result (no steps executed) rather
@@ -172,6 +184,13 @@ export async function runChatTurn(input: ChatTurnInput): Promise<ChatTurnResult>
   });
   const diagnostics: Diagnostic[] = [...context.diagnostics];
 
+  // Skills routing (issue #5): only when a catalog was supplied.
+  const routed = input.availableSkills
+    ? routeSkillsForPrompt(input.prompt, input.availableSkills, { ...(input.maxSkills !== undefined ? { maxSkills: input.maxSkills } : {}) })
+    : { selectedNames: [] as string[], skillsText: "", diagnostics: [] as Diagnostic[] };
+  diagnostics.push(...routed.diagnostics);
+  const selectedSkills = routed.selectedNames;
+
   let proposed: ProposedToolCall[];
   let providerText = "";
   try {
@@ -180,6 +199,7 @@ export async function runChatTurn(input: ChatTurnInput): Promise<ChatTurnResult>
       contextText: context.text,
       selectionRefs: (input.selection ?? []).map((s) => s.ref),
       availableTools: input.availableTools ?? [],
+      ...(routed.skillsText ? { skillsText: routed.skillsText, skillNames: selectedSkills } : {}),
     });
     providerText = turn.text;
     proposed = turn.toolCalls;
@@ -191,7 +211,7 @@ export async function runChatTurn(input: ChatTurnInput): Promise<ChatTurnResult>
       message: `Provider "${input.provider.id}" failed to propose a turn: ${detail}`,
       hint: "Check the provider probe (version/endpoint) and its env config; no tool calls were executed.",
     });
-    return { providerText, context, steps: [], diagnostics };
+    return { providerText, context, steps: [], diagnostics, selectedSkills };
   }
 
   const steps: ChatTurnStep[] = [];
@@ -229,5 +249,5 @@ export async function runChatTurn(input: ChatTurnInput): Promise<ChatTurnResult>
     }
   }
 
-  return { providerText, context, steps, diagnostics };
+  return { providerText, context, steps, diagnostics, selectedSkills };
 }

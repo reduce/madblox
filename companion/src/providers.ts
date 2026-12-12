@@ -34,6 +34,16 @@ export interface ProviderTurnInput {
   contextText: string;
   selectionRefs: string[];
   availableTools: string[];
+  /**
+   * Router-selected skill bodies as context text (issue #5), ""/absent
+   * when no skill matched. API provider: appended to the system
+   * message. Spawn-CLI provider: `skillsText` payload field (the
+   * documented system-prompt injection mechanism; installed skills
+   * in the CLI's own skills dir are the native-discovery complement).
+   */
+  skillsText?: string;
+  /** Names of the skills in `skillsText`, for logs/debugging. */
+  skillNames?: string[];
 }
 
 export interface ProviderTurnResult {
@@ -250,11 +260,18 @@ export class SpawnCliProvider implements AgentProvider {
   }
 
   async proposeTurn(input: ProviderTurnInput): Promise<ProviderTurnResult> {
+    // Skills injection for spawn-CLI (issue #5): selected skill bodies
+    // ride in the JSON payload as `skillsText` (system-prompt-style
+    // context the CLI/agent reads for this turn). Complement: the
+    // bundled-pack installer also places skills in the CLI's native
+    // skills dir (~/.claude/skills, ~/.codex/skills) for discovery by
+    // the CLI itself. GUESS: no live CLI turn has verified either path.
     const payload = JSON.stringify({
       prompt: input.prompt,
       context: input.contextText,
       selection: input.selectionRefs,
       tools: input.availableTools,
+      ...(input.skillsText ? { skillsText: input.skillsText, skills: input.skillNames ?? [] } : {}),
       instruction: "Reply with JSON {text, toolCalls:[{toolName, args}]} proposing Studio MCP tool calls. Do not execute anything yourself.",
     });
     const run = await this.runner(this.command, this.turnArgs, payload, this.timeoutMs, this.env);
@@ -368,7 +385,7 @@ export class OpenAiCompatibleProvider implements AgentProvider {
       body: {
         model: this.model,
         messages: [
-          { role: "system", content: `You propose Roblox Studio MCP tool calls. Available tools: ${input.availableTools.join(", ")}. Context:\n${input.contextText}` },
+          { role: "system", content: `You propose Roblox Studio MCP tool calls. Available tools: ${input.availableTools.join(", ")}. Context:\n${input.contextText}${input.skillsText ? `\n\n${input.skillsText}` : ""}` },
           { role: "user", content: input.prompt },
         ],
         tools: input.availableTools.map((name) => ({ type: "function", function: { name, parameters: { type: "object" } } })),
