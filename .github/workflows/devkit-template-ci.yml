@@ -38,6 +38,33 @@ jobs:
           rojo build --output /tmp/madblox-template-check.rbxlx
           ls -la /tmp/madblox-template-check.rbxlx
 
+      # Regression guard for #16: an `init.server.luau` at the mapped
+      # service node makes Rojo emit that node as a root Script named
+      # ServerScriptService, with no ServerScriptService item at all.
+      # Track <Item> nesting in the .rbxlx XML and require a Script
+      # directly inside the ServerScriptService item.
+      - name: Assert ServerScriptService contains server Script
+        run: |
+          awk '
+            /<Item class=/ {
+              depth++
+              if ($0 ~ /<Item class="ServerScriptService"/) sss_depth = depth
+              else if (sss_depth > 0 && depth == sss_depth + 1 && $0 ~ /<Item class="Script"/) { found = 1; exit }
+              next
+            }
+            /<\/Item>/ {
+              if (sss_depth > 0 && depth == sss_depth) sss_depth = 0
+              depth--
+            }
+            END {
+              if (!found) {
+                print "FAIL: built place has no Script child of ServerScriptService" > "/dev/stderr"
+                exit 1
+              }
+              print "OK: ServerScriptService contains a Script child"
+            }
+          ' /tmp/madblox-template-check.rbxlx
+
       - name: StyLua format check
         run: stylua --check src/
 
