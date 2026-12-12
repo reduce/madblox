@@ -56,7 +56,7 @@ template — no game content beyond proving each kind of mapping:
 
 | DataModel service | On disk | Proves |
 | --- | --- | --- |
-| `ServerScriptService` | `src/server/` (`init.server.luau`) | a server `Script` |
+| `ServerScriptService` | `src/server/` (`Example.server.luau`) | a server `Script` child inside the service (not `init.*`, which would make the service node itself the `Script`) |
 | `ReplicatedStorage` | `src/shared/` (`Example.luau`) | a shared `ModuleScript` required by the server script |
 | `Workspace` | `src/workspace/` (`ExamplePart.model.json`) | a non-script instance (an anchored `Part`) |
 
@@ -124,7 +124,7 @@ CI (`.github/workflows/devkit-template-ci.yml`, path-filtered to
 
 1. `rokit install --no-trust-check` — pinned tools (Rojo, Wally, StyLua, luau-lsp)
 2. `wally install` — validates `wally.toml`
-3. `rojo build` — the place builds to `.rbxlx`
+3. `rojo build` — the place builds to `.rbxlx`, and contains a `Script` child inside the `ServerScriptService` item (regression guard for #16)
 4. `stylua --check src/` — formatting matches `.stylua.toml`
 5. `rojo sourcemap` + `luau-lsp analyze` — strict-mode Luau typecheck
 
