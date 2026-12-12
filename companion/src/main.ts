@@ -1,7 +1,10 @@
 import { join } from "node:path";
 import { app, BrowserWindow, ipcMain } from "electron";
 import { StudioMcpBroker } from "./broker";
-import { startBrokerHttpServer, type BrokerHttpHandle } from "./httpServer";
+import { startBrokerHttpServer, studioInsertAsset, type BrokerHttpHandle } from "./httpServer";
+import { BlenderSidecar } from "./blender/sidecar";
+import { StudioOpenCloudTransport } from "./assets/openCloud";
+import { AnimationJobService } from "./animation/job";
 import type { Diagnostic } from "./diagnostics";
 import { ApprovalGate, parseApprovalMode, type ApprovalCallback, type ApprovalRequest } from "./approvals";
 import { runChatTurn } from "./chatTurn";
@@ -259,12 +262,42 @@ function createWindow(): BrowserWindow {
 async function startBrokerStack(): Promise<void> {
   broker = brokerFromEnv();
   await broker.start();
+  const activeBroker = broker;
   try {
     gate = new ApprovalGate({
       mode: parseApprovalMode(process.env.MADBLOX_APPROVAL_MODE),
       approve: requestApprovalFromRenderer,
     });
-    httpHandle = await startBrokerHttpServer(broker, { port: requestedPort(), host: "127.0.0.1", gate });
+    // Animation service (#25): built here from the SAME Blender sidecar
+    // and Open Cloud transport handed to the HTTP server below as
+    // `blender` / `openCloud`, so /animation/*, /assets/* and
+    // /blender/health share one sidecar supervision and the one gate
+    // above — no second sidecar process. The service builds its own
+    // asset pipeline WITHOUT a place inserter, so insertion waits for
+    // the post-generation visual audit; `placeAsset` (the same shared
+    // studioInsertAsset the server uses for /assets) runs only after
+    // audit approval. Audit frames come from the default
+    // ScreenshotAuditCapture over the broker executor (read-class).
+    const blender = new BlenderSidecar();
+    const openCloud = new StudioOpenCloudTransport(
+      (name, args) => activeBroker.callTool(name, args),
+      () => activeBroker.registry.selectedId() ?? undefined,
+    );
+    const animation = new AnimationJobService({
+      gate,
+      sidecar: blender,
+      openCloud,
+      executor: (name, args) => activeBroker.callTool(name, args),
+      placeAsset: studioInsertAsset(activeBroker),
+    });
+    httpHandle = await startBrokerHttpServer(activeBroker, {
+      port: requestedPort(),
+      host: "127.0.0.1",
+      gate,
+      blender,
+      openCloud,
+      animation,
+    });
   } catch (error) {
     const message = error instanceof Error ? error.message : String(error);
     const inUse = /EADDRINUSE/i.test(message);
