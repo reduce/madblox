@@ -26,6 +26,15 @@ exported to GLB/FBX, uploaded credential-free via Studio's
 into the place — every step behind the same approval gate. See
 "Blender sidecar asset pipeline (issue #7)" below.
 
+**Issue #9 adds studio-grade extras:** multi-client playtests (N
+concurrent clients, per-client evidence, one aggregate verdict),
+a profiling pass with structured hotspot reports (read-class
+fallback when the helper advertises no profiling tool), and
+liveops Open Cloud analytics Q&A via the bundled
+`madblox-liveops` skill — every liveops operation write-gated.
+See "Studio-grade extras (issue #9)" below. Thumbnails/icons and
+any credit marketplace stay explicitly out of scope.
+
 ## Run
 
 ```bash
@@ -161,7 +170,7 @@ missing binary.
 | Class | Tools |
 |---|---|
 | read | `list_roblox_studios`, `get_studio_state`, `search_game_tree`, `inspect_instance`, `list_place`, `script_read`, `script_search`, `script_grep`, `get_console_output`, `screen_capture`, `http_get`, `search_asset`, `wait_job_finished`, `skill` |
-| write | `multi_edit`, `execute_luau`, `start_stop_play`, `character_navigation`, `user_keyboard_input`, `user_mouse_input`, `subagent`, `generate_animation`, `generate_mesh`, `generate_material`, `generate_procedural_model`, `generate_avatar`, `insert_asset`, `upload_image`, `store_image`, `open_place`, `save_place`, `close_place`, `submit_feedback`, `open_cloud_invoke`, `blender_generate_model`, `blender_export_model`, `generate_asset`, `upload_model`, `store_asset`, `fetch_asset` |
+| write | `multi_edit`, `execute_luau`, `start_stop_play`, `character_navigation`, `user_keyboard_input`, `user_mouse_input`, `subagent`, `generate_animation`, `generate_mesh`, `generate_material`, `generate_procedural_model`, `generate_avatar`, `insert_asset`, `upload_image`, `store_image`, `open_place`, `save_place`, `close_place`, `submit_feedback`, `open_cloud_invoke` (all liveops analytics operations ride this, see below), `blender_generate_model`, `blender_export_model`, `generate_asset`, `upload_model`, `store_asset`, `fetch_asset`, `get_microprofile_capture`, `get_profile_capture`, `microprofile_capture`, `get_script_profile` (profiling candidates, #9 — unverified names, explicit write) |
 | write (default) | **any unknown tool name** — a Studio-added or renamed tool can never slip through as a read |
 
 Rationale for the non-obvious write-class calls: `execute_luau` runs
@@ -260,6 +269,88 @@ mirrored by the stub. Confirm against the live helper's
 `src/playtest/session.ts`. Result-envelope parsing (console lines,
 screenshot summary) is deliberately tolerant of text/JSON/image
 content shapes.
+
+## Studio-grade extras (issue #9)
+
+**Multi-client playtest** (`src/playtest/multi.ts`,
+`MultiPlaytestController` wrapping the unchanged #4 single-client
+controller): `startAll([{clientId, studioId, label?, scenario?}])`
+starts one play session per client concurrently — each spec needs a
+distinct `clientId` label and a distinct `studio_id` target
+(duplicates refused up front; one running session per `studio_id`
+remains the invariant). `captureAll(runId)` captures console +
+screenshot evidence per client into that client's own record;
+`stopAll(runId)` stops each running client. A client that fails to
+start, capture, or evaluate never discards another client's
+session or evidence — failures are per-client diagnostics.
+`computeVerdict(runId, evaluate?)` aggregates over each client's
+latest evidence (default evaluator: the #4 console heuristic):
+per client PASS/FAIL, or ERROR when it has no evidence (harness
+failure); aggregate **ERROR > FAIL > PASS**, with counts always
+reported. `runMultiPlaytest` chains start → capture → verdict →
+stop.
+
+**Profiling pass** (`src/profiling/`, `ProfilingController`):
+`runPass({studioId, sessionId?})` produces a structured
+`ProfilingReport` ({supported, source, hotspots[], summary{...},
+rawResults, text, diagnostics}) attached to the named playtest
+session (`session.profilingReports`) and listed via
+`listReports(sessionId?)`. The official Studio MCP tool list
+(Creator Hub, fetched 2026-12-11) publishes **no dedicated
+profiling/microprofile tool** — MicroProfiler analysis by an
+MCP-connected agent is documented, but no tool name/schema is.
+So the pass (1) tries candidate tool names
+(`get_microprofile_capture`, `get_profile_capture`,
+`microprofile_capture`, `get_script_profile` — GUESS, unobserved)
+**only when the helper's `tools/list` advertises them**, through
+the shared gate at their explicit write class (unknown tools still
+default to write); denied/failed/no-hotspot candidates are
+diagnostics, never silent; then (2) falls back to read-class
+`get_studio_state` + `get_console_output` evidence (profile/frame
+console lines surfaced), reporting `supported: false`,
+`source: "read-class-fallback"` and a `PROFILING_UNSUPPORTED`
+diagnostic. When neither yields anything the report is
+`source: "none"` with `PROFILING_FAILED`. Hotspot parsing
+(`parseHotspots`) is deliberately tolerant of JSON/text/structured
+shapes; the raw result is kept on the report.
+
+**Liveops** (`src/liveops/`, `LiveOpsClient` + bundled skill
+`skills/madblox-liveops/SKILL.md`, original MIT text written for
+madblox, routed by the existing #5 skills router): basic Open
+Cloud analytics Q&A (DAU/MAU, visits, retention, revenue,
+game-pass/developer-product sales, player sessions) via Studio's
+`open_cloud_invoke` — Studio holds credentials/scopes, madblox
+holds no key. **Classification table (conservative, decisions
+002–003 + the official "some scopes can spend" warning): every
+liveops operation is write-class**, allow-listed in
+`LIVEOPS_OPERATIONS` (`daily_active_users`, `monthly_active_users`,
+`visits`, `retention`, `revenue`, `game_passes`,
+`developer_products`, `player_sessions`); unknown operations are
+refused before the gate/executor. In `read_only` mode a query is
+denied with `TOOL_WRITE_DENIED_READ_ONLY` and never reaches Studio.
+
+**HTTP** (loopback-only, shared gate; handle exposes `http.multi`,
+`http.profiling`, `http.liveops`): `POST /playtest/multi/start`
+`{clients}`, `POST /playtest/multi/evidence` `{runId}`,
+`POST /playtest/multi/stop` `{runId}`, `GET /playtest/multi/status?runId=`,
+`POST /playtest/multi/verdict` `{runId}`, `POST /profiling/pass`
+`{studioId?, sessionId?}`, `GET /profiling/reports?sessionId=`,
+`POST /liveops/query` `{operation, params?, universeId?, question?}`
+(denied → 403, unknown operation → 400, harness failure → 502).
+
+**Explicitly not in scope (issue #9):** thumbnails/icons and any
+credit marketplace — both stay out until demand proves out.
+
+**Guesses (unverified against live Studio):** profiling candidate
+tool names and hotspot field names, and the `open_cloud_invoke`
+liveops argument shape (`{operation, ...params, universe_id}` —
+mirrors the #7 asset transport's convention). Official docs publish
+tool names/scopes, not these schemas. Confirm on a live helper and
+adjust in `src/profiling/controller.ts` / `src/liveops/liveops.ts`
+only. The demo criterion (multi-client playtest + profiling report
+on a real place) remains blocked on a machine with Studio; headless
+fake/stub proof is the gate here, never faked as live.
+
 
 ## Blender sidecar asset pipeline (issue #7)
 

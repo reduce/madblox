@@ -73,6 +73,16 @@ export const TOOL_CLASSIFICATION: readonly ToolClassificationEntry[] = [
   { name: "upload_model", toolClass: "write", note: "Open Cloud (#7): uploads a GLB/FBX model — permanent owner/group asset, publish-adjacent." },
   { name: "store_asset", toolClass: "write", note: "Generation/assets (#7): stores an asset (permanent owner/group asset)." },
   { name: "fetch_asset", toolClass: "write", note: "Generation/assets (#7): fetches/inserts an uploaded asset into the place (mutates the place)." },
+  // Profiling candidates (#9): GUESS names — the official MCP docs
+  // publish no dedicated profiling tool (fetched 2026-12-11). Listed
+  // explicitly write-class (the safe unknown default made visible);
+  // ProfilingController only calls one when tools/list advertises it.
+  // Liveops (#9) has no tool of its own: every analytics operation
+  // rides write-class open_cloud_invoke above, gated as such.
+  { name: "get_microprofile_capture", toolClass: "write", note: "Profiling (#9, unverified candidate name): microprofile-style capture if a future helper advertises it — explicit write, gate decides." },
+  { name: "get_profile_capture", toolClass: "write", note: "Profiling (#9, unverified candidate name): profile capture if advertised — explicit write." },
+  { name: "microprofile_capture", toolClass: "write", note: "Profiling (#9, unverified candidate name): microprofile capture if advertised — explicit write." },
+  { name: "get_script_profile", toolClass: "write", note: "Profiling (#9, unverified candidate name): script-profile capture if advertised — explicit write." },
 ];
 
 const BY_NAME = new Map(TOOL_CLASSIFICATION.map((e) => [e.name, e.toolClass]));

@@ -25,3 +25,17 @@ export {
   type FixLoopResult,
   type FixLoopVerdict,
 } from "./fixLoop";
+export {
+  MultiPlaytestController,
+  multiVerdictToContextText,
+  runMultiPlaytest,
+  type MultiClientRun,
+  type MultiClientSpec,
+  type MultiClientStatus,
+  type MultiClientVerdict,
+  type MultiPlaytestRun,
+  type MultiStartResult,
+  type MultiVerdict,
+  type MultiVerdictResult,
+  type RunMultiPlaytestInput,
+} from "./multi";

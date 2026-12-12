@@ -8,6 +8,9 @@ import { PlaytestController } from "./playtest/session";
 import { BlenderSidecar, type BlenderSidecarLike } from "./blender/sidecar";
 import { AssetPipeline } from "./assets/pipeline";
 import { StudioOpenCloudTransport, type OpenCloudTransport } from "./assets/openCloud";
+import { MultiPlaytestController } from "./playtest/multi";
+import { ProfilingController } from "./profiling/controller";
+import { LiveOpsClient } from "./liveops/liveops";
 
 type AnyRecord = { [key: string]: unknown };
 
@@ -50,6 +53,12 @@ export interface BrokerHttpHandle {
   gate: ApprovalGate;
   /** Playtest controller backing /playtest/* (shares `gate`). */
   playtest: PlaytestController;
+  /** Multi-client playtest coordinator (#9) over `playtest`. */
+  multi: MultiPlaytestController;
+  /** Profiling passes (#9), attached to playtest sessions when given. */
+  profiling: ProfilingController;
+  /** Liveops/Open Cloud analytics client (#9), write-gated. */
+  liveops: LiveOpsClient;
   /** Blender sidecar + asset pipeline backing /assets/* and /blender/health. */
   blender: BlenderSidecarLike;
   assets: AssetPipeline;
@@ -73,6 +82,12 @@ export interface BrokerHttpOptions {
   maxPolls?: number;
   /** Custom playtest controller; must share the gate above. */
   playtest?: PlaytestController;
+  /** Custom multi-client coordinator; must wrap the playtest controller above. */
+  multi?: MultiPlaytestController;
+  /** Custom profiling controller; must share the gate above. */
+  profiling?: ProfilingController;
+  /** Custom liveops client; must share the gate above. */
+  liveops?: LiveOpsClient;
 }
 
 const LOOPBACK_HOSTS: Record<string, true> = { "127.0.0.1": true, "::1": true, localhost: true };
@@ -143,6 +158,19 @@ export async function startBrokerHttpServer(
       listStudioIds: () => broker.registry.list().map((s) => s.studioId),
     });
 
+  const multi = options.multi ?? new MultiPlaytestController(playtest);
+  const profiling =
+    options.profiling ??
+    new ProfilingController({
+      executor: (name, args) => broker.callTool(name, args),
+      gate,
+      playtest,
+      listToolNames: async () => (await broker.listTools()).map((t) => t.name),
+    });
+  const liveops =
+    options.liveops ??
+    new LiveOpsClient({ executor: (name, args) => broker.callTool(name, args), gate });
+
   const blender: BlenderSidecarLike = options.blender ?? new BlenderSidecar();
   const assets: AssetPipeline =
     options.assets ??
@@ -181,7 +209,7 @@ export async function startBrokerHttpServer(
 
   const sendPlaytestDiagnostic = (res: ServerResponse, diagnostic: Diagnostic): void => {
     const status =
-      diagnostic.code === "UNKNOWN_STUDIO_ID" || diagnostic.code === "PLAYTEST_SESSION_NOT_FOUND"
+      diagnostic.code === "UNKNOWN_STUDIO_ID" || diagnostic.code === "PLAYTEST_SESSION_NOT_FOUND" || diagnostic.code === "MULTI_PLAYTEST_RUN_NOT_FOUND"
         ? 404
         : diagnostic.code.startsWith("TOOL_")
           ? 403
@@ -424,6 +452,136 @@ export async function startBrokerHttpServer(
         return;
       }
 
+
+      if (method === "POST" && route === "/playtest/multi/start") {
+        const body = await readJsonBody(req);
+        const rec = body !== null && typeof body === "object" ? (body as AnyRecord) : {};
+        if (!Array.isArray(rec.clients)) {
+          sendErrorDiagnostic(res, 400, {
+            code: "MULTI_CLIENT_INVALID",
+            severity: "error",
+            message: "POST /playtest/multi/start requires {clients: [{clientId, studioId}, ...]}.",
+            hint: "One distinct studio_id and clientId per client; GET /sessions lists valid studio_id values.",
+          });
+          return;
+        }
+        const specs = (rec.clients as unknown[]).map((item) => {
+          const s = item !== null && typeof item === "object" ? (item as AnyRecord) : {};
+          return {
+            clientId: typeof s.clientId === "string" ? s.clientId : "",
+            studioId: typeof s.studioId === "string" ? s.studioId : typeof s.studio_id === "string" ? s.studio_id : "",
+            ...(typeof s.label === "string" ? { label: s.label } : {}),
+            ...(typeof s.scenario === "string" ? { scenario: s.scenario } : {}),
+          };
+        });
+        const started = await multi.startAll(specs);
+        if (!started.run) {
+          const diagnostic = started.diagnostic as Diagnostic;
+          sendErrorDiagnostic(res, diagnostic.code === "MULTI_CLIENT_DUPLICATE_STUDIO" ? 400 : 400, diagnostic);
+          return;
+        }
+        sendJson(res, 200, { ok: started.ok, run: started.run, diagnostics: started.run.diagnostics });
+        return;
+      }
+
+      if (method === "POST" && (route === "/playtest/multi/evidence" || route === "/playtest/multi/stop" || route === "/playtest/multi/verdict")) {
+        const body = await readJsonBody(req);
+        const rec = body !== null && typeof body === "object" ? (body as AnyRecord) : {};
+        const runRaw = rec.runId ?? rec.run_id ?? rec.id;
+        const runId = typeof runRaw === "string" ? runRaw : "";
+        if (route === "/playtest/multi/evidence") {
+          const captured = await multi.captureAll(runId);
+          if (!captured.ok || !captured.run) {
+            sendPlaytestDiagnostic(res, captured.diagnostic as Diagnostic);
+            return;
+          }
+          sendJson(res, 200, { run: captured.run, diagnostics: captured.run.diagnostics });
+          return;
+        }
+        if (route === "/playtest/multi/stop") {
+          const stopped = await multi.stopAll(runId);
+          if (!stopped.ok || !stopped.run) {
+            sendPlaytestDiagnostic(res, stopped.diagnostic as Diagnostic);
+            return;
+          }
+          sendJson(res, 200, { run: stopped.run, diagnostics: stopped.run.diagnostics });
+          return;
+        }
+        const judged = multi.computeVerdict(runId, undefined, typeof rec.expectedResult === "string" ? rec.expectedResult : "");
+        if ("diagnostic" in judged) {
+          sendPlaytestDiagnostic(res, judged.diagnostic);
+          return;
+        }
+        sendJson(res, 200, { verdict: judged, diagnostics: judged.diagnostics });
+        return;
+      }
+
+      if (method === "GET" && route === "/playtest/multi/status") {
+        const runId = url.searchParams.get("runId");
+        if (runId) {
+          const run = multi.getRun(runId);
+          if (!run) {
+            sendPlaytestDiagnostic(res, {
+              code: "MULTI_PLAYTEST_RUN_NOT_FOUND",
+              severity: "error",
+              message: `No multi-client playtest run "${runId}".`,
+              hint: "GET /playtest/multi/status without a runId lists every multi-client run.",
+            });
+            return;
+          }
+          sendJson(res, 200, { run, runs: multi.listRuns() });
+          return;
+        }
+        sendJson(res, 200, { run: null, runs: multi.listRuns() });
+        return;
+      }
+
+      if (method === "POST" && route === "/profiling/pass") {
+        const body = await readJsonBody(req);
+        const rec = body !== null && typeof body === "object" ? (body as AnyRecord) : {};
+        const studioRaw = rec.studioId ?? rec.studio_id;
+        const studioId = typeof studioRaw === "string" && studioRaw.length > 0 ? studioRaw : (broker.registry.selectedId() ?? "");
+        const pass = await profiling.runPass({
+          studioId,
+          ...(typeof rec.sessionId === "string" ? { sessionId: rec.sessionId } : typeof rec.session_id === "string" ? { sessionId: rec.session_id } : {}),
+        });
+        if (pass.report.source === "none") {
+          const diagnostic = pass.report.diagnostics.find((d) => d.code === "PROFILING_FAILED") ?? pass.diagnostic ?? pass.report.diagnostics[0];
+          if (diagnostic) {
+            sendErrorDiagnostic(res, 502, diagnostic);
+            return;
+          }
+        }
+        sendJson(res, 200, { report: pass.report, diagnostics: pass.report.diagnostics });
+        return;
+      }
+
+      if (method === "GET" && route === "/profiling/reports") {
+        const sessionId = url.searchParams.get("sessionId");
+        sendJson(res, 200, { reports: profiling.listReports(sessionId ?? undefined) });
+        return;
+      }
+
+      if (method === "POST" && route === "/liveops/query") {
+        const body = await readJsonBody(req);
+        const rec = body !== null && typeof body === "object" ? (body as AnyRecord) : {};
+        const operation = typeof rec.operation === "string" ? rec.operation : "";
+        const paramsRaw = rec.params;
+        const result = await liveops.query({
+          operation,
+          ...(paramsRaw !== null && typeof paramsRaw === "object" && !Array.isArray(paramsRaw) ? { params: paramsRaw as AnyRecord } : {}),
+          ...(typeof rec.universeId === "string" || typeof rec.universeId === "number" ? { universeId: rec.universeId } : typeof rec.universe_id === "string" || typeof rec.universe_id === "number" ? { universeId: rec.universe_id } : {}),
+          ...(typeof rec.question === "string" ? { question: rec.question } : {}),
+        });
+        if (!result.ok) {
+          const diagnostic = result.diagnostics[0] as Diagnostic;
+          const status = diagnostic.code === "LIVEOPS_OPERATION_UNSUPPORTED" ? 400 : diagnostic.code.startsWith("TOOL_") ? 403 : 502;
+          sendJson(res, status, { ok: false, result, error: diagnostic, diagnostics: result.diagnostics, toolClass: result.toolClass });
+          return;
+        }
+        sendJson(res, 200, { ok: true, result, diagnostics: result.diagnostics, toolClass: result.toolClass });
+        return;
+      }
       if (method === "GET" && route === "/blender/health") {
         const health = await blender.health();
         sendJson(res, 200, { ...health, approvalMode: gate.mode });
@@ -548,6 +706,9 @@ export async function startBrokerHttpServer(
     url: `http://${host}:${address.port}`,
     gate,
     playtest,
+    multi,
+    profiling,
+    liveops,
     blender,
     assets,
     close: async () => {
