@@ -1,6 +1,11 @@
 import { createServer, type IncomingMessage, type Server, type ServerResponse } from "node:http";
 import { BrokerNotReadyError, type StudioMcpBroker } from "./broker";
 import type { Diagnostic } from "./diagnostics";
+import { ApprovalGate, type ApprovalCallback, type ApprovalMode } from "./approvals";
+import { summarizeDiff } from "./chatTurn";
+import { classifyTool } from "./toolClassification";
+
+type AnyRecord = { [key: string]: unknown };
 
 /**
  * Loopback HTTP bridge in front of {@link StudioMcpBroker}.
@@ -8,14 +13,14 @@ import type { Diagnostic } from "./diagnostics";
  * Binds to 127.0.0.1 ONLY (any other host is refused): the broker must
  * never be reachable from the network, and it handles no credentials.
  *
- * Endpoints (this slice is list/pick/diagnose only — there is
- * deliberately no tools/call endpoint):
+ * Endpoints:
  *   GET  /health          { ok, state, selectedStudioId }
  *   GET  /diagnostics     { diagnostics, state, helperPath }
  *   GET  /sessions        { sessions, selectedStudioId, diagnostics }
  *   POST /sessions/refresh  same shape, after re-listing from Studio
  *   POST /sessions/select { studioId } -> selection, or 404 diagnostic
- *   GET  /tools           { tools } or 503 + diagnostic
+ *   GET  /tools           { tools (with toolClass), approvalMode } or 503
+ *   POST /tools/call      { name, arguments } gated+classified; 403 on deny
  *   POST /refresh         diagnostics + sessions + tools in one shot
  *
  * Failures are JSON diagnostics with 4xx/5xx statuses — never hangs:
@@ -28,11 +33,17 @@ export interface BrokerHttpHandle {
   port: number;
   url: string;
   close(): Promise<void>;
+  gate: ApprovalGate;
 }
 
 export interface BrokerHttpOptions {
   port?: number;
   host?: string;
+  /** Shared approval gate; built from the fields below when omitted. */
+  gate?: ApprovalGate;
+  approvalMode?: ApprovalMode;
+  approvalCallback?: ApprovalCallback;
+  approvalTimeoutMs?: number;
 }
 
 const LOOPBACK_HOSTS: Record<string, true> = { "127.0.0.1": true, "::1": true, localhost: true };
@@ -87,6 +98,13 @@ export async function startBrokerHttpServer(
     throw new Error(`Refusing to bind non-loopback host "${host}": the Studio MCP broker is loopback-only.`);
   }
   const requestedPort = options.port ?? 0;
+  const gate =
+    options.gate ??
+    new ApprovalGate({
+      mode: options.approvalMode ?? "read_only",
+      ...(options.approvalCallback ? { approve: options.approvalCallback } : {}),
+      ...(options.approvalTimeoutMs ? { timeoutMs: options.approvalTimeoutMs } : {}),
+    });
 
   const sessionsBody = () => ({
     sessions: broker.registry.list(),
@@ -115,6 +133,7 @@ export async function startBrokerHttpServer(
           ok: true,
           state: broker.state,
           selectedStudioId: broker.registry.selectedId(),
+          approvalMode: gate.mode,
         });
         return;
       }
@@ -171,10 +190,45 @@ export async function startBrokerHttpServer(
         return;
       }
 
+      if (method === "POST" && route === "/tools/call") {
+        const parsed = await readJsonBody(req);
+        const direct = parsed !== null && typeof parsed === "object" ? (parsed as AnyRecord) : {};
+        const paramsRaw = direct.params;
+        const params = paramsRaw !== null && typeof paramsRaw === "object" ? (paramsRaw as AnyRecord) : {};
+        const nameRaw = direct.name ?? direct.tool ?? params.name;
+        const argsRaw = direct.arguments ?? direct.args ?? params.arguments ?? params.args ?? {};
+        if (typeof nameRaw !== "string" || nameRaw.length === 0) {
+          sendErrorDiagnostic(res, 400, {
+            code: "INVALID_TOOL_CALL",
+            severity: "error",
+            message: "tools/call body must be JSON with a non-empty string tool name (name, tool, or params.name).",
+            hint: "POST {\"name\": \"script_read\", \"arguments\": { ... }} to /tools/call.",
+          });
+          return;
+        }
+        const args = argsRaw !== null && typeof argsRaw === "object" && !Array.isArray(argsRaw) ? (argsRaw as AnyRecord) : {};
+        const toolClass = classifyTool(nameRaw);
+        const decision = await gate.decide(nameRaw, args, summarizeDiff(nameRaw, args));
+        if (!decision.allowed) {
+          const deniedDiag = decision.diagnostic as Diagnostic;
+          sendJson(res, 403, { error: deniedDiag, diagnostics: [deniedDiag], toolClass, allowed: false });
+          return;
+        }
+        const result = await broker.callTool(nameRaw, args);
+        sendJson(res, 200, {
+          result,
+          toolClass,
+          allowed: true,
+          diagnostics: decision.diagnostic ? [decision.diagnostic] : broker.diagnostics(),
+        });
+        return;
+      }
+
       if (method === "GET" && route === "/tools") {
         const force = url.searchParams.get("refresh") === "1";
         const tools = await broker.listTools(force);
-        sendJson(res, 200, { tools, diagnostics: broker.diagnostics() });
+        const classified = tools.map((t) => ({ ...t, toolClass: classifyTool(t.name) }));
+        sendJson(res, 200, { tools: classified, approvalMode: gate.mode, diagnostics: broker.diagnostics() });
         return;
       }
 
@@ -196,7 +250,7 @@ export async function startBrokerHttpServer(
         code: "NOT_FOUND",
         severity: "warn",
         message: `No route for ${method} ${route}.`,
-        hint: "Available: GET /health, GET /diagnostics, GET /sessions, POST /sessions/refresh, POST /sessions/select, GET /tools, POST /refresh.",
+        hint: "Available: GET /health, GET /diagnostics, GET /sessions, POST /sessions/refresh, POST /sessions/select, GET /tools, POST /tools/call, POST /refresh.",
       });
     } catch (error) {
       if (error instanceof BrokerNotReadyError) {
@@ -226,6 +280,7 @@ export async function startBrokerHttpServer(
     host,
     port: address.port,
     url: `http://${host}:${address.port}`,
+    gate,
     close: () =>
       new Promise<void>((resolve, reject) => {
         server.close((error) => (error ? reject(error) : resolve()));

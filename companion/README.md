@@ -4,8 +4,10 @@ Desktop companion (issue [#2](https://github.com/reduce/madblox/issues/2)) that
 spawns Roblox Studio's official MCP helper (`StudioMCP`) over stdio and
 re-exposes it to MCP clients over **loopback HTTP (127.0.0.1 only)**.
 
-**This slice is list / pick / diagnose only** — no agent chat, no tool-call
-endpoint, no writes, no publish, no credential handling.
+**Current slice (issue #3): chat with a user-configured agent, Explorer
+selection context, and approval modes** on top of the #2 broker. Writes
+exist only behind classification + the approval gate (below); there is
+still no publish endpoint owned by madblox, and no credential handling.
 
 ## Run
 
@@ -31,6 +33,12 @@ missing binary.
 | `MADBLOX_STUDIO_MCP_CMD` | Explicit helper command line, whitespace-split (path + args) |
 | `MADBLOX_BROKER_PORT` | Loopback HTTP port for the Electron app (default `43117`; `0` = ephemeral) |
 | `MADBLOX_BROKER_TIMEOUT_MS` | Per-request timeout for handshake / tools/list / tools/call (default `5000`, CLI only) |
+| `MADBLOX_APPROVAL_MODE` | `read_only` (default) / `approve_edits` / `full_auto` |
+| `MADBLOX_PROVIDER_MODE` | `spawn-claude` / `spawn-codex` / `openai` / `fake` (tests) |
+| `MADBLOX_CLAUDE_CMD` / `MADBLOX_CODEX_CMD` | Explicit CLI binary for spawn mode (default: `claude` / `codex` on PATH) |
+| `MADBLOX_PROVIDER_BASE_URL` | OpenAI-compatible endpoint base URL (default `http://127.0.0.1:11434/v1`) |
+| `MADBLOX_PROVIDER_API_KEY` | Optional endpoint API key; omitted = no-key local endpoint. Env-only: never stored or logged |
+| `MADBLOX_PROVIDER_MODEL` | Model name for the OpenAI-compatible endpoint |
 
 ## What it does
 
@@ -44,9 +52,14 @@ missing binary.
   reports `NO_SESSIONS` / `MULTIPLE_SESSIONS` diagnostics.
 - **Loopback HTTP** (`src/httpServer.ts`): binds `127.0.0.1` only (any other
   host is refused). `GET /health`, `GET /diagnostics`, `GET /sessions`,
-  `POST /sessions/refresh`, `POST /sessions/select`, `GET /tools`,
-  `POST /refresh`. There is deliberately **no `tools/call` endpoint** in
-  this slice.
+  `POST /sessions/refresh`, `POST /sessions/select`, `GET /tools`
+  (each tool annotated with its `toolClass`), `POST /tools/call`,
+  `POST /refresh`. `POST /tools/call` accepts `{name, arguments}`
+  (also `tool`/`args` or MCP-style `{params:{name,arguments}}`): every
+  call is classified and gated before the broker forwards it; denials
+  return `403` with a structured diagnostic and never reach Studio.
+  Default approval mode over HTTP is `read_only` unless the embedding
+  process passes a gate/mode.
 - **Diagnostics** (`src/diagnostics.ts`): filesystem-level probe of the
   Studio app + helper (macOS `/Applications/RobloxStudio.app/Contents/MacOS/StudioMCP`,
   Windows `%LOCALAPPDATA%\Roblox\mcp.bat`), combined with runtime
@@ -55,12 +68,74 @@ missing binary.
   `HELPER_STALE_OR_INCOMPATIBLE`, `NO_SESSIONS`, `MULTIPLE_SESSIONS`,
   `BROKER_NOT_READY`, `PORT_IN_USE`, `UNKNOWN_STUDIO_ID`. Each carries an
   actionable hint.
-- **Electron shell** (`src/main.ts`, `src/preload.ts`, `renderer/`): minimal
-  window with a `studio_id` picker, diagnostics panel, and tool list over
-  IPC (`contextBridge`, sandbox on, no nodeIntegration). The main process
-  is the only GUI-coupled file; all broker logic is GUI-free and tested
-  headlessly.
+- **Electron shell** (`src/main.ts`, `src/preload.ts`, `renderer/`): window
+  with a `studio_id` picker, diagnostics panel, tool list, Explorer tree
+  with click-to-attach selection, chat box, approval-mode select, and an
+  approve/deny prompt over IPC (`contextBridge`, sandbox on, no
+  nodeIntegration). The main process is the only GUI-coupled file; all
+  broker/chat/approval logic is GUI-free and tested headlessly. The
+  window itself was not launched/eyeballed in this environment.
 - **Headless CLI** (`src/cli.ts`): `npm run start:headless`.
+- **Tool classification** (`src/toolClassification.ts`): read-class vs
+  write-class against the official Studio MCP taxonomy (research §4.1).
+  Only explicitly listed observer tools are read-class; **unknown tools
+  default to write-class**.
+- **Approval engine** (`src/approvals.ts`): `read_only` denies all
+  writes; `approve_edits` requires an async approval callback per write
+  (deny / timeout / missing callback / callback error all deny);
+  `full_auto` allows writes. Every denial is a structured diagnostic
+  (`TOOL_WRITE_DENIED_READ_ONLY`, `TOOL_APPROVAL_DENIED`,
+  `TOOL_APPROVAL_TIMEOUT`, `TOOL_APPROVAL_UNAVAILABLE`,
+  `TOOL_APPROVAL_ERROR`) — never a silent drop. Reads never prompt.
+- **Providers** (`src/providers.ts`): one `AgentProvider` interface
+  (`probe` + `proposeTurn`) with spawn-CLI, OpenAI-compatible, and fake
+  (test double) implementations — see "Provider modes" below.
+- **Chat turn loop** (`src/chatTurn.ts`): prompt + Explorer selection
+  context (assembled via read-class `inspect_instance` / `script_read`
+  calls only) → provider proposes calls → gate per call → executor →
+  per-step result + diff summary (old/new text lines where the call
+  carries them). GUI-free and unit-tested.
+
+## Tool classification (official Studio MCP taxonomy, research §4.1)
+
+| Class | Tools |
+|---|---|
+| read | `list_roblox_studios`, `get_studio_state`, `search_game_tree`, `inspect_instance`, `list_place`, `script_read`, `script_search`, `script_grep`, `get_console_output`, `screen_capture`, `http_get`, `search_asset`, `wait_job_finished`, `skill` |
+| write | `multi_edit`, `execute_luau`, `start_stop_play`, `character_navigation`, `user_keyboard_input`, `user_mouse_input`, `subagent`, `generate_animation`, `generate_mesh`, `generate_material`, `generate_procedural_model`, `generate_avatar`, `insert_asset`, `upload_image`, `store_image`, `open_place`, `save_place`, `close_place`, `submit_feedback`, `open_cloud_invoke` |
+| write (default) | **any unknown tool name** — a Studio-added or renamed tool can never slip through as a read |
+
+Rationale for the non-obvious write-class calls: `execute_luau` runs
+arbitrary code; `start_stop_play` and the input/navigation tools mutate
+session state; `subagent` may delegate to an acting agent; `open_place` /
+`close_place` change the session's place; `save_place` persists mutations;
+`open_cloud_invoke` / upload / store / generate tools are publish- or
+spend-adjacent. No publish-class tool is exposed without write
+classification (and therefore approval gating).
+
+## Provider modes (decision 002 constraints)
+
+- **Spawn-user-CLI** (`spawn-claude` / `spawn-codex`): madblox spawns the
+  user's own installed, unmodified Claude Code / Codex CLI; that process
+  holds the user's sign-in. madblox never sees, stores, or replays a
+  subscription credential (decision 002 mode S). Whether driving a
+  user's CLI under a personal subscription is permitted is **UNKNOWN**
+  (002 §1–2) — UI copy makes no "bring your plan" claim. Tests exercise
+  only the `--version` health probe (plus an injected runner); no real
+  subscription turn runs in tests/CI.
+- **OpenAI-compatible endpoint** (`openai`): user-supplied base URL +
+  optional API key for any OpenAI-compatible endpoint, including local
+  no-key servers. Config comes from process env only
+  (`MADBLOX_PROVIDER_*`); madblox stores nothing beyond the current
+  process env and never logs the key. A missing key sends no
+  `Authorization` header (local mode).
+- **Fake** (`fake`): scripted test double for the turn loop.
+
+The Electron renderer wires the same APIs: Explorer tree from
+`search_game_tree`, click-to-attach selection context, chat send via
+`chat:send`, approval-mode select, and an approve/deny prompt driven by
+the main process gate callback (timeout or window-close = deny). The
+renderer/main are typechecked; launching the window by eye was not done
+in this environment.
 
 ## Test fixture
 
@@ -114,9 +189,36 @@ rationale here):
    standard exists); `PORT_IN_USE` is diagnosed and the in-window IPC
    picker keeps working.
 
+Issue #3 additions (2026-12-11):
+
+9. **Classification defaults unknown → write.** Only the observer tools
+   in the official taxonomy (research §4.1) are read-class; everything
+   else — including publish/spend-adjacent tools (`save_place`,
+   `open_cloud_invoke`, upload/store) — is write-class and gated. A
+   future Studio tool can never silently become an unprompted read.
+10. **Approval gate is a headless async callback.** Modes
+    `read_only` / `approve_edits` / `full_auto`; in `approve_edits` a
+    deny, timeout (default 30s), missing callback, or callback error
+    all deny with a structured diagnostic. The Electron main process
+    supplies a callback that forwards the request (with diff summary)
+    to the renderer; no answer = deny. HTTP embeds the same gate, so
+    classification + mode enforcement is provable without a GUI.
+11. **Providers behind one interface, per decision 002.** (a)
+    Spawn-user-CLI: spawn the user's own unmodified Claude Code/Codex;
+    madblox holds no subscription credential and makes no "use your
+    plan" claim (permission is UNKNOWN). (b) OpenAI-compatible:
+    env-only base URL/key/model, local no-key supported, key never
+    logged or persisted. (c) Fake scripted double for tests. No real
+    subscription turn runs in tests/CI — spawn tests cover the
+    `--version` probe and an injected runner only.
+12. **Selection context is read-class only.** Chat turns assemble
+    attached Explorer nodes via `inspect_instance` (and `script_read`
+    for script-looking refs) through the same executor; a failed read
+    degrades to a diagnostic, never a write.
+
 ## Proven vs blocked
 
-**Proven** (`npm test`, 7/7, `node:test` vs the stub fixture):
+**Proven** (`npm test`, 16/16, `node:test` vs the stub fixture; 7 from #2 + 9 new):
 
 - Broker spawns a stdio MCP server, handshakes, and lists tools
   (`list_roblox_studios`, `get_studio_state`, `multi_edit` passthrough).
@@ -131,6 +233,25 @@ rationale here):
 - Headless CLI on this (Studio-less) machine prints `STUDIO_MISSING` with
   install/enable hints and exits `2` in well under a second.
 - `npx tsc --noEmit` clean (strict).
+- Classification table cases: every §4.1 read tool reads, every write /
+  publish-adjacent tool writes, unknown names default to write.
+- All three approval modes headlessly: `read_only` denies writes with a
+  diagnostic and never executes them; `approve_edits` allows on callback
+  true and denies on false / timeout / missing callback / callback
+  error; `full_auto` allows (unknown tools allowed with a warn).
+- Selection-context assembly against the stub performs only read-class
+  calls (`inspect_instance`, `script_read`) and attaches their results.
+- Fake-provider end-to-end turns: prompt → proposed `multi_edit` →
+  approve → stub applies it (result surfaced, diff summary present);
+  deny path leaves the stub untouched.
+- HTTP `POST /tools/call`: read allowed in `read_only`; write denied
+  `403` + diagnostic; `full_auto` write and unknown-tool (write-class)
+  call reach the stub; malformed body `400`.
+- Provider probes without any real agent turn: spawn `--version`
+  against a stand-in binary (ok) and a missing binary (structured
+  diagnostic); OpenAI-compatible `/models` probe via fake fetch —
+  no-key local mode sends no `Authorization` header; spawn
+  `proposeTurn` parsing via an injected runner.
 
 **Blocked / not proven here:**
 
@@ -154,14 +275,31 @@ rationale here):
   are skipped rather than guessed. Confirm against the real helper when
   unblocked and tighten if needed.
 - **Windows path untested** (see decision 7).
+- **Live chat/agent turns are BLOCKED, not claimed.** No real Claude
+  Code / Codex subscription turn and no live endpoint turn were run
+  (Studio absent here; tests must not drive subscriptions). The spawn
+  turn protocol (JSON stdin payload, JSON/NDJSON tool-call parsing,
+  `claude -p` / `codex exec` turn args) is a documented **guess** in
+  `src/providers.ts` until verified against the user's real CLIs.
+  Likewise the exact `search_game_tree` / `inspect_instance` argument
+  and result shapes are guesses (research §4.1 names the tools, not
+  their schemas); the renderer unwraps plausible MCP envelopes.
+  Issue #3's live demo criterion (prompt → approved change visible in
+  a real place) stays open until Studio + a user-configured provider
+  are exercised by eye (this PR uses `Refs #3`, not `Closes`).
 
 ## Safety
 
 - Loopback-only (`127.0.0.1`); non-loopback binds are refused at startup.
 - No credentials are handled, stored, or requested. Studio holds any Open
   Cloud credentials; this slice never asks for keys.
-- Read-only surface: the only tool invoked is `list_roblox_studios`; no
-  HTTP `tools/call` endpoint exists. No chat, no edits, no publish.
+- Writes exist only behind classification + approval gating:
+  `read_only` (the HTTP/server default) denies every write-class call,
+  unknown tools default to write-class, and denials never reach Studio.
+  Publish-class tools (`save_place`, `open_cloud_invoke`, upload/store)
+  are write-class — never exposed ungated. No subscription credential
+  is handled: spawn mode lets the user's own CLI hold its sign-in;
+  endpoint keys come from env only and are never stored or logged.
 - Official trust warning applies (research §4.1): MCP clients can reach any
   place the user can open in Studio — which is why the picker names every
   `studio_id` and selection is explicit when several sessions are open.
