@@ -11,6 +11,12 @@ import { StudioOpenCloudTransport, type OpenCloudTransport } from "./assets/open
 import { MultiPlaytestController } from "./playtest/multi";
 import { ProfilingController } from "./profiling/controller";
 import { LiveOpsClient } from "./liveops/liveops";
+import { AnimationJobService } from "./animation/job";
+import {
+  registerAnimationRoutes,
+  type AnimationRouter,
+  type AnimationRouteHandler,
+} from "./animation/http";
 
 type AnyRecord = { [key: string]: unknown };
 
@@ -33,6 +39,12 @@ type AnyRecord = { [key: string]: unknown };
  *   POST /playtest/stop   { sessionId } gated stop
  *   GET  /playtest/status ?sessionId=  playtest session(s)
  *   POST /playtest/evidence { sessionId } screenshot + console capture
+ *   POST /animation/jobs  {prompt, name?, rigType?, clipName?, format?, studioId?} -> 202 {job}
+ *   GET  /animation/jobs  {jobs}
+ *   GET  /animation/jobs/:id  {job} (audit attached once captured; 404 unknown id)
+ *   POST /animation/jobs/:id/cancel  {job}
+ *   GET  /animation/jobs/:id/audit  {audit, job} (404 before capture)
+ *   POST /animation/jobs/:id/audit  {decision:"approve"|"reject", reason?} -> gated insert / rejection
  *
  * Playtest start/stop are write-class and go through the SAME
  * approval gate as /tools/call (shared `gate`); evidence capture
@@ -62,6 +74,8 @@ export interface BrokerHttpHandle {
   /** Blender sidecar + asset pipeline backing /assets/* and /blender/health. */
   blender: BlenderSidecarLike;
   assets: AssetPipeline;
+  /** Animation job service backing /animation/* (#8 routes, #25 wiring). Shares gate/sidecar/openCloud above. */
+  animation: AnimationJobService;
 }
 
 export interface BrokerHttpOptions {
@@ -88,6 +102,8 @@ export interface BrokerHttpOptions {
   profiling?: ProfilingController;
   /** Custom liveops client; must share the gate above. */
   liveops?: LiveOpsClient;
+  /** Custom animation job service (#25); must share the gate above. Defaults to one built over the same blender sidecar + openCloud transport as `assets`. */
+  animation?: AnimationJobService;
 }
 
 const LOOPBACK_HOSTS: Record<string, true> = { "127.0.0.1": true, "::1": true, localhost: true };
@@ -133,6 +149,26 @@ function internalErrorDiagnostic(prefix: string, error: unknown): Diagnostic {
   };
 }
 
+/**
+ * Place inserter shared by the asset pipeline and the animation
+ * service (#25): gated `insert_asset` through the broker, falling
+ * back to the selected Studio session. Exported so `main.ts` can
+ * build the animation service over the exact same inserter the
+ * server uses for /assets/*.
+ */
+export function studioInsertAsset(
+  broker: StudioMcpBroker,
+): (input: { assetId: string; studioId?: string }) => Promise<unknown> {
+  return ({ assetId, studioId }) =>
+    broker.callTool("insert_asset", {
+      assetId,
+      asset_id: assetId,
+      ...(studioId ?? broker.registry.selectedId()
+        ? { studio_id: studioId ?? broker.registry.selectedId() }
+        : {}),
+    });
+}
+
 export async function startBrokerHttpServer(
   broker: StudioMcpBroker,
   options: BrokerHttpOptions = {},
@@ -172,28 +208,73 @@ export async function startBrokerHttpServer(
     new LiveOpsClient({ executor: (name, args) => broker.callTool(name, args), gate });
 
   const blender: BlenderSidecarLike = options.blender ?? new BlenderSidecar();
+  const openCloud: OpenCloudTransport =
+    options.openCloud ??
+    new StudioOpenCloudTransport(
+      (name, args) => broker.callTool(name, args),
+      () => broker.registry.selectedId() ?? undefined,
+    );
   const assets: AssetPipeline =
     options.assets ??
     new AssetPipeline({
       gate,
       sidecar: blender,
-      openCloud:
-        options.openCloud ??
-        new StudioOpenCloudTransport(
-          (name, args) => broker.callTool(name, args),
-          () => broker.registry.selectedId() ?? undefined,
-        ),
-      placeAsset: ({ assetId, studioId }) =>
-        broker.callTool("insert_asset", {
-          assetId,
-          asset_id: assetId,
-          ...(studioId ?? broker.registry.selectedId()
-            ? { studio_id: studioId ?? broker.registry.selectedId() }
-            : {}),
-        }),
+      openCloud,
+      placeAsset: studioInsertAsset(broker),
       ...(options.pollIntervalMs !== undefined ? { pollIntervalMs: options.pollIntervalMs } : {}),
       ...(options.maxPolls !== undefined ? { maxPolls: options.maxPolls } : {}),
     });
+
+  // Animation (#25): reuse the SAME gate, Blender sidecar instance and
+  // Open Cloud transport built above for /assets/* + /blender/health —
+  // no second sidecar supervision. The service deliberately does NOT
+  // reuse `assets`: AnimationJobService builds its own pipeline WITHOUT
+  // a place inserter (and wraps the sidecar with its rig checker), so
+  // insertion stays blocked until the visual audit is approved; its
+  // `placeAsset` (same studioInsertAsset as /assets) runs only then.
+  // The default audit capture is ScreenshotAuditCapture over the broker
+  // executor (read-class screen_capture), like playtest evidence.
+  const animation: AnimationJobService =
+    options.animation ??
+    new AnimationJobService({
+      gate,
+      sidecar: blender,
+      openCloud,
+      executor: (name, args) => broker.callTool(name, args),
+      placeAsset: studioInsertAsset(broker),
+      ...(options.pollIntervalMs !== undefined ? { pollIntervalMs: options.pollIntervalMs } : {}),
+      ...(options.maxPolls !== undefined ? { maxPolls: options.maxPolls } : {}),
+    });
+
+  // Adapter: registerAnimationRoutes (#8) targets a minimal router
+  // interface; compile its ":param" patterns to regexes and dispatch
+  // from handle() below under the same loopback/auth posture as every
+  // other route (this server only ever binds loopback hosts).
+  interface AnimationRouteEntry {
+    method: string;
+    regex: RegExp;
+    params: string[];
+    handler: AnimationRouteHandler;
+  }
+  const animationRoutes: AnimationRouteEntry[] = [];
+  const animationRouter: AnimationRouter = {
+    addRoute(method, pattern, handler) {
+      const params: string[] = [];
+      const source = pattern
+        .split("/")
+        .map((segment) => {
+          if (segment.startsWith(":")) {
+            params.push(segment.slice(1));
+            return "([^/]+)";
+          }
+          return segment.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+        })
+        .join("/");
+      animationRoutes.push({ method: method.toUpperCase(), regex: new RegExp(`^${source}$`), params, handler });
+      return animationRouter;
+    },
+  };
+  registerAnimationRoutes(animationRouter, animation);
 
   const sendAssetDiagnostic = (res: ServerResponse, diagnostic: Diagnostic): void => {
     const status =
@@ -670,11 +751,37 @@ export async function startBrokerHttpServer(
         return;
       }
 
+      if (route === "/animation/jobs" || route.startsWith("/animation/jobs/")) {
+        const entry = animationRoutes.find((e) => e.method === method && e.regex.test(route));
+        if (!entry) {
+          sendErrorDiagnostic(res, 404, {
+            code: "NOT_FOUND",
+            severity: "warn",
+            message: "No route for " + method + " " + route + ".",
+            hint: "Animation routes: POST/GET /animation/jobs, GET /animation/jobs/ID, POST /animation/jobs/ID/cancel, GET/POST /animation/jobs/ID/audit.",
+          });
+          return;
+        }
+        const matched = entry.regex.exec(route);
+        const params = Object.fromEntries(
+          entry.params.map((name, idx) => [
+            name,
+            decodeURIComponent((matched?.[idx + 1] as string) ?? ""),
+          ]),
+        );
+        const query = Object.fromEntries(url.searchParams.entries());
+        const body = method === "GET" ? {} : await readJsonBody(req);
+        const response = await entry.handler({ method, path: route, params, query, body });
+        sendJson(res, response.status, response.body);
+        return;
+      }
+
+
       sendErrorDiagnostic(res, 404, {
         code: "NOT_FOUND",
         severity: "warn",
         message: `No route for ${method} ${route}.`,
-        hint: "Available: GET /health, GET /diagnostics, GET /sessions, POST /sessions/refresh, POST /sessions/select, GET /tools, POST /tools/call, POST /refresh, POST /playtest/start, POST /playtest/stop, GET /playtest/status, POST /playtest/evidence.",
+        hint: "Available: GET /health, GET /diagnostics, GET /sessions, POST /sessions/refresh, POST /sessions/select, GET /tools, POST /tools/call, POST /refresh, POST /playtest/start, POST /playtest/stop, GET /playtest/status, POST /playtest/evidence, POST/GET /animation/jobs, GET /animation/jobs/ID, POST /animation/jobs/ID/cancel, GET/POST /animation/jobs/ID/audit.",
       });
     } catch (error) {
       if (error instanceof BrokerNotReadyError) {
@@ -711,8 +818,10 @@ export async function startBrokerHttpServer(
     liveops,
     blender,
     assets,
+    animation,
     close: async () => {
       assets.cancelAll();
+      for (const job of animation.listJobs()) animation.cancel(job.id);
       await new Promise<void>((resolve, reject) => {
         server.close((error) => (error ? reject(error) : resolve()));
         // Drop idle keep-alive sockets so close does not stall shutdown.

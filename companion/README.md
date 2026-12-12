@@ -164,6 +164,25 @@ missing binary.
   `GET /assets/jobs`, `GET /assets/jobs/<id>`, `POST /assets/jobs/<id>/cancel`,
   `GET /blender/health`. Loopback-only, shared gate; the handle also
   exposes `http.blender` / `http.assets`.
+- **Animation HTTP** (in `src/httpServer.ts`, routes from
+  `src/animation/http.ts`, jobs from `src/animation/job.ts`):
+  `POST /animation/jobs` `{prompt, name?, rigType? ("r6"|"r15"),
+  clipName?, format? ("glb"|"fbx"), studioId?, auditFrameCount?}` →
+  `202` job (generation + rig validation + visual audit run in
+  background), `GET /animation/jobs`, `GET /animation/jobs/ID`
+  (audit attached once captured; `404` unknown id),
+  `POST /animation/jobs/ID/cancel`, `GET /animation/jobs/ID/audit`
+  (`404` before capture), `POST /animation/jobs/ID/audit`
+  `{decision: "approve"|"reject", reason?}` — approve runs the gated
+  insert and completes the job with its insert ref; reject is
+  terminal and inserts nothing. Loopback-only, shared gate; the
+  handle also exposes `http.animation`. No new env vars: jobs reuse
+  the broker port (`MADBLOX_BROKER_PORT`) and the Blender sidecar
+  config (`MADBLOX_BLENDER_MCP_CMD`, see `GET /blender/health`).
+  `main.ts` builds the `AnimationJobService` from the same Blender
+  sidecar + Open Cloud transport instances handed to the server for
+  `/assets/*` (one sidecar supervision, one gate); its pipeline has
+  no place inserter, so insertion waits for audit approval.
 
 ## Tool classification (official Studio MCP taxonomy, research §4.1)
 
