@@ -1,5 +1,6 @@
 import type { ApprovalGate } from "../approvals";
 import type { ToolExecutor } from "../chatTurn";
+import type { ProfilingReport } from "../profiling/report";
 import type { Diagnostic } from "../diagnostics";
 
 /**
@@ -68,6 +69,8 @@ export interface PlaytestSession {
   scenario?: string;
   evidence: PlaytestEvidence[];
   diagnostics: Diagnostic[];
+  /** Profiling reports attached by ProfilingController (#9). */
+  profilingReports?: ProfilingReport[];
 }
 
 export interface PlaytestStartResult {
@@ -302,6 +305,7 @@ export class PlaytestController {
         startedAt: this.nowIso(),
         ...(input.scenario ? { scenario: input.scenario } : {}),
         evidence: [],
+        profilingReports: [],
         diagnostics: gated.decision.diagnostic ? [gated.decision.diagnostic] : [],
       };
       this.sessions.set(session.id, session);
