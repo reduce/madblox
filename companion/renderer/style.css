@@ -1,0 +1,86 @@
+:root {
+  color-scheme: light dark;
+  font-family: -apple-system, "Segoe UI", sans-serif;
+}
+
+body {
+  margin: 0;
+  padding: 20px 24px 32px;
+  line-height: 1.45;
+}
+
+h1 {
+  font-size: 20px;
+  margin: 0 0 4px;
+}
+
+h2 {
+  font-size: 15px;
+  margin: 24px 0 8px;
+}
+
+.scope,
+.selection-status,
+.bridge-status {
+  opacity: 0.75;
+  font-size: 13px;
+}
+
+.row {
+  display: flex;
+  gap: 8px;
+  align-items: center;
+}
+
+select {
+  flex: 1;
+  min-width: 0;
+  padding: 6px 8px;
+}
+
+button {
+  padding: 6px 14px;
+  cursor: pointer;
+}
+
+button:disabled,
+select:disabled {
+  cursor: default;
+  opacity: 0.6;
+}
+
+.diagnostics,
+.tools {
+  margin: 0;
+  padding-left: 18px;
+  font-size: 13px;
+}
+
+.diag {
+  margin: 6px 0;
+}
+
+.diag-error strong {
+  color: #c0392b;
+}
+
+.diag-warn strong {
+  color: #b7791f;
+}
+
+.diag-ok strong {
+  color: #1e8449;
+}
+
+.diag .hint {
+  display: block;
+  opacity: 0.8;
+}
+
+.tool-error {
+  color: #c0392b;
+}
+
+.tool-desc {
+  opacity: 0.75;
+}
