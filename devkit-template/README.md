@@ -24,8 +24,12 @@ project's GitHub releases when this template was written:
 git clone https://github.com/reduce/madblox.git
 cd madblox/devkit-template
 
-# 1. Install Rokit itself (once per machine; macOS/Linux):
-curl -sSf https://raw.githubusercontent.com/rojo-rbx/rokit/main/scripts/install.sh | bash
+# 1. Install the pinned Rokit itself (once per machine; macOS/Linux):
+curl -sSf https://raw.githubusercontent.com/rojo-rbx/rokit/v1.2.0/scripts/install.sh | bash -s -- 1.2.0
+#    Pinned to 1.2.0 — the same version CI installs (see table above).
+#    The `v1.2.0` URL pins the installer script and `bash -s -- 1.2.0`
+#    passes the version to it; with no argument it would install the
+#    latest Rokit release instead.
 #    then make sure ~/.rokit/bin is on your PATH, e.g.:
 export PATH="$HOME/.rokit/bin:$PATH"
 
@@ -83,37 +87,76 @@ and map the package folders into `default.project.json` (e.g.
 
 ## Onboarding an existing game (`rojo syncback`)
 
-Syncback converts a saved place file into this on-disk Rojo layout:
+Syncback converts a saved place file into an on-disk Rojo layout. It
+cannot add or remove Instances that exist only in the project file or
+only in the place file, so start from a **clean** onboarding project —
+not from this template's `default.project.json` and `src/` examples.
+Reusing the template project aborts when your place lacks a service it
+maps (e.g. `ReplicatedStorage`), and template example files that are
+not part of your place get removed instead of converted.
 
 1. In Roblox Studio, open your existing game and **Save to File** as a
    `.rbxlx` (or `.rbxl`) place file, e.g. `~/my-game.rbxlx`. Close Studio —
-   syncback works on the file, not a live session.
-2. In this template, adapt `default.project.json` so its tree covers the
-   services your game uses (the three mappings above are the starting
-   point; add e.g. `StarterPlayerScripts`, `StarterGui`, … as needed).
+   syncback works on the file, not a live session. Note which top-level
+   services your place actually has (Studio Explorer, before closing).
+2. Create a clean onboarding project in a fresh, empty directory. Name
+   only the services present in your place file, each mapped to its own
+   **empty** directory — no template example files. The example below is
+   for a place whose only service is `Workspace`; add a tree node and a
+   matching empty directory for every other service your place has
+   (e.g. `ServerScriptService`, `ReplicatedStorage`, `StarterGui`), and
+   omit every template service your place does not have:
+
+   ```sh
+   # Run from your devkit-template checkout (where `rokit install`
+   # put the pinned tools on PATH). Create one empty directory per
+   # service present — `src/workspace` for the example below:
+   mkdir -p ~/my-game/src/workspace
+   ```
+
+   and save this as `~/my-game/onboard.project.json`:
+
+   ```json
+   {
+   	"name": "my-game",
+   	"tree": {
+   		"$className": "DataModel",
+   		"Workspace": {
+   			"$path": "src/workspace"
+   		}
+   	}
+   }
+   ```
+
 3. Preview what syncback would write:
 
    ```sh
-   rojo syncback --dry-run --input ~/my-game.rbxlx default.project.json
+   rojo syncback --dry-run --input ~/my-game.rbxlx ~/my-game/onboard.project.json
    ```
 
 4. Run it for real (drop `--dry-run`; add `--non-interactive` to skip the
    confirmation prompt):
 
    ```sh
-   rojo syncback --input ~/my-game.rbxlx default.project.json
+   rojo syncback --input ~/my-game.rbxlx ~/my-game/onboard.project.json
    ```
 
-5. Review the result like any other change — `git status` / `git diff` —
-   then prove the onboarded game builds headlessly:
+5. Review the result like any other change — `git status` / `git diff`
+   if the new directory is a repo — then prove the onboarded game
+   builds headlessly:
 
    ```sh
-   rojo build --output /tmp/my-game.rbxlx
-   stylua --check src/
+   rojo build ~/my-game/onboard.project.json --output /tmp/my-game.rbxlx
+   stylua --check ~/my-game/src/
    ```
 
+   Once it builds, the generated `onboard.project.json` and `src/` are
+   your game's Rojo project — e.g. copy them into your `devkit-template`
+   checkout as its `default.project.json` and `src/`, replacing the
+   template examples, if that is where the game will live.
+
    Syncback is not a complete, automatic conversion of every game:
-   instances outside the services named in `default.project.json`, and
+   instances outside the services named in the clean project file, and
    some binary-only assets, need manual follow-up in the project file
    and on disk. The headless build in step 5 is how you know it worked.
 
