@@ -1,0 +1,11 @@
+{
+	"ClassName": "Part",
+	"Properties": {
+		"Name": "ExamplePart",
+		"Anchored": true,
+		"Size": [4, 1, 4],
+		"Position": [0, 0.5, 0],
+		"Color": [0.2, 0.6, 0.9],
+		"Material": "SmoothPlastic"
+	}
+}
