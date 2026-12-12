@@ -12,9 +12,10 @@ import { parseStudioList, SessionRegistry, type StudioSession } from "./sessions
  * keeps a session registry (studio_id picker data), and exposes tool
  * listing passthrough. Transport to MCP clients lives in httpServer.ts.
  *
- * This slice is list/pick/diagnose only: the HTTP layer exposes no
- * tools/call endpoint, and internally the only tool invoked is
- * `list_roblox_studios` (read-only). No chat, no writes, no publish.
+ * The HTTP layer exposes a gated tools/call endpoint (issue #3):
+ * every call is classified (toolClassification.ts) and gated
+ * (approvals.ts) before broker.ts forwards it. Internally,
+ * session refresh still invokes only `list_roblox_studios`.
  *
  * Failure contract: `start()` never throws and never hangs. Missing
  * Studio/helper, a helper that exits immediately, and handshake or
@@ -289,6 +290,25 @@ export class StudioMcpBroker {
         throw error;
       }
       const diagnostic = this.failureDiagnostic(error, "tools/list");
+      this.recordFailure(diagnostic);
+      throw new BrokerNotReadyError(diagnostic);
+    }
+  }
+
+  /**
+   * Raw tools/call passthrough. Classification and approval gating
+   * live in the HTTP layer and chatTurn; gate before calling this.
+   * The only ungated internal caller is list_roblox_studios above.
+   */
+  async callTool(name: string, args: { [key: string]: unknown }) {
+    const client = this.requireClient();
+    try {
+      return await withTimeout(client.callTool(name, args), this.timeoutMs, name);
+    } catch (error) {
+      if (error instanceof BrokerNotReadyError) {
+        throw error;
+      }
+      const diagnostic = this.failureDiagnostic(error, name);
       this.recordFailure(diagnostic);
       throw new BrokerNotReadyError(diagnostic);
     }

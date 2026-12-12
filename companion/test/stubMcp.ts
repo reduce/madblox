@@ -107,6 +107,42 @@ function handle(req: JsonRpcRequest): void {
             content: [{ type: "text", text: JSON.stringify(sessions()) }],
           },
         });
+      } else if (toolName === "multi_edit") {
+        const argRec = (params.arguments ?? {}) as { [key: string]: unknown };
+        send({
+          jsonrpc: "2.0",
+          id,
+          result: {
+            content: [{ type: "text", text: JSON.stringify({ applied: true, arguments: argRec }) }],
+          },
+        });
+      } else if (toolName === "script_read") {
+        const argRec = (params.arguments ?? {}) as { [key: string]: unknown };
+        send({
+          jsonrpc: "2.0",
+          id,
+          result: {
+            content: [{ type: "text", text: JSON.stringify({ path: argRec.path ?? null, source: "-- stub source" }) }],
+          },
+        });
+      } else if (toolName === "inspect_instance") {
+        const argRec = (params.arguments ?? {}) as { [key: string]: unknown };
+        const p = typeof argRec.path === "string" ? argRec.path : "stub";
+        send({
+          jsonrpc: "2.0",
+          id,
+          result: {
+            content: [{ type: "text", text: JSON.stringify({ path: p, className: "Script", Name: p }) }],
+          },
+        });
+      } else if (toolName === "search_game_tree") {
+        send({
+          jsonrpc: "2.0",
+          id,
+          result: {
+            content: [{ type: "text", text: JSON.stringify([{ name: "ServerScriptService", className: "ServerScriptService", children: [{ name: "Hello", className: "Script" }] }]) }],
+          },
+        });
       } else {
         send({
           jsonrpc: "2.0",

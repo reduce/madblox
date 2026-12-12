@@ -2,7 +2,7 @@
   "name": "madblox-companion",
   "version": "0.1.0",
   "private": true,
-  "description": "madblox desktop companion: brokers the official Roblox Studio MCP server (stdio) to loopback HTTP. List/pick/diagnose slice only - no chat, no writes, no publish.",
+  "description": "madblox desktop companion: brokers the official Roblox Studio MCP server (stdio) to loopback HTTP. Chat with user-configured providers, Explorer context, and approval-gated tools/call (issue #3).",
   "main": "dist/src/main.js",
   "scripts": {
     "build": "tsc -p tsconfig.json",

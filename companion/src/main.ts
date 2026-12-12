@@ -3,6 +3,9 @@ import { app, BrowserWindow, ipcMain } from "electron";
 import { StudioMcpBroker } from "./broker";
 import { startBrokerHttpServer, type BrokerHttpHandle } from "./httpServer";
 import type { Diagnostic } from "./diagnostics";
+import { ApprovalGate, parseApprovalMode, type ApprovalCallback, type ApprovalRequest } from "./approvals";
+import { runChatTurn } from "./chatTurn";
+import { providerFromEnv, providerNotConfiguredDiagnostic } from "./providers";
 
 /**
  * Electron main process (the only GUI-coupled module; all broker logic
@@ -10,8 +13,8 @@ import type { Diagnostic } from "./diagnostics";
  *
  * Starts the broker, exposes it to MCP clients over loopback HTTP
  * (127.0.0.1 only, MADBLOX_BROKER_PORT, default 43117), and serves the
- * minimal renderer (session picker + diagnostics + tool list) over IPC.
- * This slice is list/pick/diagnose only: no chat, no writes, no publish.
+ * minimal renderer (session picker + diagnostics + tool list +
+ * Explorer tree + chat + approval prompt, issue #3) over IPC.
  */
 
 const DEFAULT_PORT = 43117;
@@ -34,6 +37,31 @@ let broker: StudioMcpBroker | null = null;
 let httpHandle: BrokerHttpHandle | null = null;
 let extraDiagnostics: Diagnostic[] = [];
 let mainWindow: BrowserWindow | null = null;
+let gate: ApprovalGate | null = null;
+const pendingApprovals = new Map();
+let approvalSeq = 0;
+
+const requestApprovalFromRenderer: ApprovalCallback = (request) => {
+  if (!mainWindow) {
+    return Promise.resolve(false);
+  }
+  const id = String(++approvalSeq);
+  return new Promise(function (resolve) {
+    pendingApprovals.set(id, resolve);
+    mainWindow?.webContents.send("chat:approval-request", {
+      id,
+      toolName: request.toolName,
+      toolClass: request.toolClass,
+      summary: request.summary ?? "",
+      timeoutMs: request.timeoutMs,
+    });
+    setTimeout(function () {
+      if (pendingApprovals.delete(id)) {
+        resolve(false);
+      }
+    }, request.timeoutMs + 1000);
+  });
+};
 
 function withExtra(diagnostics: Diagnostic[]): Diagnostic[] {
   return [...diagnostics, ...extraDiagnostics];
@@ -60,6 +88,7 @@ async function refreshSnapshot(): Promise<Record<string, unknown>> {
     diagnostics: withExtra(active.diagnostics()),
     sessions: active.registry.list(),
     selectedStudioId: active.registry.selectedId(),
+    approvalMode: gate?.mode ?? null,
     tools,
     toolsError,
   };
@@ -125,6 +154,80 @@ function registerIpc(): void {
     };
   });
   ipcMain.handle("broker:refresh", () => refreshSnapshot());
+  ipcMain.handle("chat:set-mode", (_event, modeRaw: unknown) => {
+    const mode = parseApprovalMode(
+      typeof modeRaw === "string" ? modeRaw : undefined,
+      gate?.mode ?? "read_only",
+    );
+    gate?.setMode(mode);
+    return { ok: true, approvalMode: gate?.mode ?? null };
+  });
+  ipcMain.handle("chat:approval-decision", (_event, id: unknown, allowed: unknown) => {
+    if (typeof id === "string") {
+      const resolvePending = pendingApprovals.get(id);
+      if (resolvePending) {
+        pendingApprovals.delete(id);
+        resolvePending(allowed === true);
+      }
+    }
+    return { ok: true };
+  });
+  ipcMain.handle("explorer:tree", async () => {
+    const active = broker as StudioMcpBroker;
+    const studioId = active.registry.selectedId();
+    try {
+      const tree = await active.callTool("search_game_tree", studioId ? { studio_id: studioId } : {});
+      return { tree, diagnostics: withExtra(active.diagnostics()) };
+    } catch (error) {
+      const detail = error instanceof Error ? error.message : String(error);
+      return {
+        tree: null,
+        diagnostics: withExtra([
+          ...active.diagnostics(),
+          {
+            code: "EXPLORER_TREE_FAILED",
+            severity: "error" as const,
+            message: `Could not load the Explorer tree: ${detail}`,
+            hint: "Open a place in Studio, enable it as an MCP server, pick its session above, then refresh the tree.",
+          },
+        ]),
+      };
+    }
+  });
+  ipcMain.handle("chat:send", async (_event, payload: unknown) => {
+    const active = broker as StudioMcpBroker;
+    const rec = payload !== null && typeof payload === "object" ? (payload as { [key: string]: unknown }) : {};
+    const prompt = typeof rec.prompt === "string" ? rec.prompt : "";
+    const rawSelection = Array.isArray(rec.selection) ? rec.selection : [];
+    const selection: { ref: string; className?: string }[] = [];
+    for (const item of rawSelection) {
+      if (item === null || typeof item !== "object") continue;
+      const entry = item as { [key: string]: unknown };
+      const ref = typeof entry.ref === "string" ? entry.ref : typeof entry.path === "string" ? entry.path : "";
+      if (!ref) continue;
+      selection.push({ ref, ...(typeof entry.className === "string" ? { className: entry.className } : {}) });
+    }
+    const provider = providerFromEnv();
+    if (!provider || !gate) {
+      return { providerText: "", steps: [], diagnostics: [providerNotConfiguredDiagnostic()] };
+    }
+    let availableTools: string[] = [];
+    try {
+      availableTools = (await active.listTools()).map((t) => t.name);
+    } catch {
+      availableTools = [];
+    }
+    const studioId = active.registry.selectedId();
+    return runChatTurn({
+      prompt,
+      selection,
+      provider,
+      gate,
+      executor: (name, args) => active.callTool(name, args),
+      availableTools,
+      ...(studioId ? { studioId } : {}),
+    });
+  });
 }
 
 function createWindow(): BrowserWindow {
@@ -144,6 +247,10 @@ function createWindow(): BrowserWindow {
     if (mainWindow === win) {
       mainWindow = null;
     }
+    for (const resolvePending of pendingApprovals.values()) {
+      resolvePending(false);
+    }
+    pendingApprovals.clear();
   });
   void win.loadFile(join(__dirname, "..", "..", "renderer", "index.html"));
   return win;
@@ -153,7 +260,11 @@ async function startBrokerStack(): Promise<void> {
   broker = brokerFromEnv();
   await broker.start();
   try {
-    httpHandle = await startBrokerHttpServer(broker, { port: requestedPort(), host: "127.0.0.1" });
+    gate = new ApprovalGate({
+      mode: parseApprovalMode(process.env.MADBLOX_APPROVAL_MODE),
+      approve: requestApprovalFromRenderer,
+    });
+    httpHandle = await startBrokerHttpServer(broker, { port: requestedPort(), host: "127.0.0.1", gate });
   } catch (error) {
     const message = error instanceof Error ? error.message : String(error);
     const inUse = /EADDRINUSE/i.test(message);

@@ -14,8 +14,10 @@
     <main>
       <h1>madblox companion</h1>
       <p class="scope">
-        Studio MCP broker — list / pick / diagnose only. No chat, no edits, no
-        publish in this slice.
+        Studio MCP broker + user-configured agent chat. You supply the agent:
+        your own installed Claude Code / Codex CLI (madblox spawns it; it
+        holds your sign-in), or an API-key/local endpoint from environment.
+        madblox stores no credentials.
       </p>
 
       <section aria-labelledby="diagnostics-heading">
@@ -34,6 +36,43 @@
           <button id="refresh-button" type="button">Refresh</button>
         </div>
         <p id="selection-status" class="selection-status"></p>
+      </section>
+
+      <section aria-labelledby="explorer-heading">
+        <h2 id="explorer-heading">Explorer</h2>
+        <div class="row">
+          <button id="explorer-refresh" type="button">Load Explorer tree</button>
+          <span id="explorer-status" class="selection-status">Click a node to attach it to the next prompt as context.</span>
+        </div>
+        <ul id="explorer-tree" class="explorer-tree"></ul>
+        <p id="attached-selection" class="selection-status"></p>
+      </section>
+
+      <section aria-labelledby="chat-heading">
+        <h2 id="chat-heading">Chat</h2>
+        <label for="approval-mode">Approval mode</label>
+        <div class="row">
+          <select id="approval-mode">
+            <option value="read_only">Read-only (writes denied)</option>
+            <option value="approve_edits">Approve edits (prompt per write)</option>
+            <option value="full_auto">Full-auto (apply without prompting)</option>
+          </select>
+        </div>
+        <div id="approval-prompt" class="approval-prompt" hidden>
+          <p><strong>Approval requested</strong></p>
+          <pre id="approval-summary"></pre>
+          <div class="row">
+            <button id="approval-approve" type="button">Approve</button>
+            <button id="approval-deny" type="button">Deny</button>
+          </div>
+        </div>
+        <label for="chat-prompt">Prompt</label>
+        <textarea id="chat-prompt" rows="4" placeholder="Ask the agent… (attached Explorer selection is sent as context)"></textarea>
+        <div class="row">
+          <button id="chat-send" type="button">Send</button>
+          <span id="chat-status" class="selection-status"></span>
+        </div>
+        <div id="chat-log" class="chat-log" aria-live="polite"></div>
       </section>
 
       <section aria-labelledby="tools-heading">
