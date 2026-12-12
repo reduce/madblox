@@ -1,0 +1,15 @@
+[package]
+name = "reduce/madblox-devkit-template"
+version = "0.1.0"
+registry = "https://github.com/UpliftGames/wally-index"
+realm = "shared"
+authors = ["reduce"]
+license = "MIT"
+description = "Minimal madblox Dev Kit template package. Add dependencies under [dependencies] / [server-dependencies] / [dev-dependencies]."
+homepage = "https://github.com/reduce/madblox"
+
+[dependencies]
+
+[server-dependencies]
+
+[dev-dependencies]

@@ -1,0 +1,47 @@
+name: devkit-template
+
+on:
+  push:
+    paths:
+      - "devkit-template/**"
+      - ".github/workflows/devkit-template-ci.yml"
+  pull_request:
+    paths:
+      - "devkit-template/**"
+      - ".github/workflows/devkit-template-ci.yml"
+
+jobs:
+  headless-gates:
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: devkit-template
+    steps:
+      - uses: actions/checkout@v4
+
+      # Pinned Rokit (v1.2.0) + the tools pinned in devkit-template/rokit.toml.
+      - name: Install pinned toolchain via Rokit
+        uses: CompeyDev/setup-rokit@1d9390883f7ebce19d48f5b8d006e11d387c92ab # v0.2.1
+        with:
+          version: v1.2.0
+          path: devkit-template
+          token: ${{ github.token }}
+
+      - name: Install project tools (explicit, headless)
+        run: rokit install --no-trust-check
+
+      - name: Validate Wally manifest
+        run: wally install
+
+      - name: Rojo build (headless)
+        run: |
+          rojo build --output /tmp/madblox-template-check.rbxlx
+          ls -la /tmp/madblox-template-check.rbxlx
+
+      - name: StyLua format check
+        run: stylua --check src/
+
+      - name: Luau typecheck (rojo sourcemap + luau-lsp analyze)
+        run: |
+          rojo sourcemap default.project.json --output sourcemap.json
+          luau-lsp analyze --sourcemap sourcemap.json src/

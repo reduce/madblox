@@ -1,0 +1,15 @@
+{
+	"name": "madblox-devkit-template",
+	"tree": {
+		"$className": "DataModel",
+		"ServerScriptService": {
+			"$path": "src/server"
+		},
+		"ReplicatedStorage": {
+			"$path": "src/shared"
+		},
+		"Workspace": {
+			"$path": "src/workspace"
+		}
+	}
+}
