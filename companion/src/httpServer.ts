@@ -5,6 +5,9 @@ import { ApprovalGate, type ApprovalCallback, type ApprovalMode } from "./approv
 import { summarizeDiff } from "./chatTurn";
 import { classifyTool } from "./toolClassification";
 import { PlaytestController } from "./playtest/session";
+import { BlenderSidecar, type BlenderSidecarLike } from "./blender/sidecar";
+import { AssetPipeline } from "./assets/pipeline";
+import { StudioOpenCloudTransport, type OpenCloudTransport } from "./assets/openCloud";
 
 type AnyRecord = { [key: string]: unknown };
 
@@ -47,6 +50,9 @@ export interface BrokerHttpHandle {
   gate: ApprovalGate;
   /** Playtest controller backing /playtest/* (shares `gate`). */
   playtest: PlaytestController;
+  /** Blender sidecar + asset pipeline backing /assets/* and /blender/health. */
+  blender: BlenderSidecarLike;
+  assets: AssetPipeline;
 }
 
 export interface BrokerHttpOptions {
@@ -57,6 +63,14 @@ export interface BrokerHttpOptions {
   approvalMode?: ApprovalMode;
   approvalCallback?: ApprovalCallback;
   approvalTimeoutMs?: number;
+  /** Custom asset pipeline; must share the gate above when supplied. */
+  assets?: AssetPipeline;
+  /** Custom Blender sidecar (tests inject a fake-stdio-backed one). */
+  blender?: BlenderSidecarLike;
+  /** Custom Open Cloud transport; defaults to Studio `open_cloud_invoke`. */
+  openCloud?: OpenCloudTransport;
+  pollIntervalMs?: number;
+  maxPolls?: number;
   /** Custom playtest controller; must share the gate above. */
   playtest?: PlaytestController;
 }
@@ -128,6 +142,42 @@ export async function startBrokerHttpServer(
       gate,
       listStudioIds: () => broker.registry.list().map((s) => s.studioId),
     });
+
+  const blender: BlenderSidecarLike = options.blender ?? new BlenderSidecar();
+  const assets: AssetPipeline =
+    options.assets ??
+    new AssetPipeline({
+      gate,
+      sidecar: blender,
+      openCloud:
+        options.openCloud ??
+        new StudioOpenCloudTransport(
+          (name, args) => broker.callTool(name, args),
+          () => broker.registry.selectedId() ?? undefined,
+        ),
+      placeAsset: ({ assetId, studioId }) =>
+        broker.callTool("insert_asset", {
+          assetId,
+          asset_id: assetId,
+          ...(studioId ?? broker.registry.selectedId()
+            ? { studio_id: studioId ?? broker.registry.selectedId() }
+            : {}),
+        }),
+      ...(options.pollIntervalMs !== undefined ? { pollIntervalMs: options.pollIntervalMs } : {}),
+      ...(options.maxPolls !== undefined ? { maxPolls: options.maxPolls } : {}),
+    });
+
+  const sendAssetDiagnostic = (res: ServerResponse, diagnostic: Diagnostic): void => {
+    const status =
+      diagnostic.code === "ASSET_JOB_NOT_FOUND"
+        ? 404
+        : diagnostic.code === "ASSET_JOB_INVALID" || diagnostic.code === "ASSET_JOB_NOT_CANCELLABLE"
+          ? diagnostic.code === "ASSET_JOB_INVALID" ? 400 : 409
+          : diagnostic.code.startsWith("TOOL_")
+            ? 403
+            : 502;
+    sendErrorDiagnostic(res, status, diagnostic);
+  };
 
   const sendPlaytestDiagnostic = (res: ServerResponse, diagnostic: Diagnostic): void => {
     const status =
@@ -374,6 +424,94 @@ export async function startBrokerHttpServer(
         return;
       }
 
+      if (method === "GET" && route === "/blender/health") {
+        const health = await blender.health();
+        sendJson(res, 200, { ...health, approvalMode: gate.mode });
+        return;
+      }
+
+      if (method === "POST" && route === "/assets/jobs") {
+        const body = await readJsonBody(req);
+        const rec = body !== null && typeof body === "object" ? (body as AnyRecord) : {};
+        const promptRaw = rec.prompt ?? rec.spec;
+        if (typeof promptRaw !== "string" || promptRaw.trim().length === 0) {
+          sendAssetDiagnostic(res, {
+            code: "ASSET_JOB_INVALID",
+            severity: "error",
+            message: "POST /assets/jobs requires a non-empty string \"prompt\" (or \"spec\").",
+            hint: "POST {\"prompt\": \"low-poly stylised crate\", \"format\": \"glb\"} to /assets/jobs; poll GET /assets/jobs/<id> for status.",
+          });
+          return;
+        }
+        const formatRaw = rec.format;
+        const format = formatRaw === "fbx" ? "fbx" : formatRaw === undefined || formatRaw === "glb" ? "glb" : null;
+        if (format === null) {
+          sendAssetDiagnostic(res, {
+            code: "ASSET_JOB_INVALID",
+            severity: "error",
+            message: `Unsupported asset format ${JSON.stringify(formatRaw)}; expected "glb" or "fbx".`,
+            hint: "POST {\"prompt\": \"...\", \"format\": \"glb\"} to /assets/jobs.",
+          });
+          return;
+        }
+        const job = assets.createJob({
+          prompt: promptRaw,
+          format,
+          ...(typeof rec.name === "string" ? { name: rec.name } : {}),
+          ...(typeof rec.description === "string" ? { description: rec.description } : {}),
+          ...(typeof rec.studioId === "string" ? { studioId: rec.studioId } : typeof rec.studio_id === "string" ? { studioId: rec.studio_id } : {}),
+        });
+        // Runs in background: moderation polling can take minutes. runJob never throws.
+        void assets.runJob(job.id).catch(() => undefined);
+        sendJson(res, 202, { job, diagnostics: job.diagnostics });
+        return;
+      }
+
+      if (method === "GET" && route === "/assets/jobs") {
+        sendJson(res, 200, { jobs: assets.listJobs() });
+        return;
+      }
+
+      const assetJobMatch = /^\/assets\/jobs\/([^/]+)(\/cancel)?$/.exec(route);
+      if (assetJobMatch) {
+        const jobId = decodeURIComponent(assetJobMatch[1] as string);
+        const isCancel = assetJobMatch[2] !== undefined;
+        const job = assets.getJob(jobId);
+        if (!job) {
+          sendAssetDiagnostic(res, {
+            code: "ASSET_JOB_NOT_FOUND",
+            severity: "error",
+            message: `No asset job "${jobId}".`,
+            hint: "GET /assets/jobs lists job ids from POST /assets/jobs responses.",
+          });
+          return;
+        }
+        if (method === "GET" && !isCancel) {
+          sendJson(res, 200, { job });
+          return;
+        }
+        if (method === "POST" && isCancel) {
+          if (!assets.cancel(jobId)) {
+            sendAssetDiagnostic(res, {
+              code: "ASSET_JOB_NOT_CANCELLABLE",
+              severity: "warn",
+              message: `Asset job "${jobId}" is already ${job.state} and cannot be cancelled.`,
+              hint: "GET /assets/jobs/<id> shows the terminal state and evidence.",
+            });
+            return;
+          }
+          sendJson(res, 200, { job: assets.getJob(jobId) ?? job });
+          return;
+        }
+        sendErrorDiagnostic(res, 404, {
+          code: "NOT_FOUND",
+          severity: "warn",
+          message: `No route for ${method} ${route}.`,
+          hint: "Use GET /assets/jobs/<id> for status and POST /assets/jobs/<id>/cancel to cancel.",
+        });
+        return;
+      }
+
       sendErrorDiagnostic(res, 404, {
         code: "NOT_FOUND",
         severity: "warn",
@@ -410,11 +548,16 @@ export async function startBrokerHttpServer(
     url: `http://${host}:${address.port}`,
     gate,
     playtest,
-    close: () =>
-      new Promise<void>((resolve, reject) => {
+    blender,
+    assets,
+    close: async () => {
+      assets.cancelAll();
+      await new Promise<void>((resolve, reject) => {
         server.close((error) => (error ? reject(error) : resolve()));
         // Drop idle keep-alive sockets so close does not stall shutdown.
         server.closeIdleConnections?.();
-      }),
+      });
+      await blender.close();
+    },
   };
 }

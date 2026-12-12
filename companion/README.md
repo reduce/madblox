@@ -18,6 +18,14 @@ fix iteration → re-run; cap default 5, `EXHAUSTED` ≠ `ERROR`). See
 and screenshot/console tools read-class, per the existing
 classification table.
 
+**Issue #7 adds the Blender sidecar asset pipeline:** an external
+Blender MCP server (GPL-3.0 upstream, launched as an unmodified separate
+process — never vendored, decision 004) generates a model that is
+exported to GLB/FBX, uploaded credential-free via Studio's
+`open_cloud_invoke`, moderation-polled, import-checked, and inserted
+into the place — every step behind the same approval gate. See
+"Blender sidecar asset pipeline (issue #7)" below.
+
 ## Run
 
 ```bash
@@ -48,6 +56,11 @@ missing binary.
 | `MADBLOX_PROVIDER_BASE_URL` | OpenAI-compatible endpoint base URL (default `http://127.0.0.1:11434/v1`) |
 | `MADBLOX_PROVIDER_API_KEY` | Optional endpoint API key; omitted = no-key local endpoint. Env-only: never stored or logged |
 | `MADBLOX_PROVIDER_MODEL` | Model name for the OpenAI-compatible endpoint |
+| `MADBLOX_BLENDER_MCP_CMD` | External Blender MCP server command line, whitespace-split (path + args). Unset = sidecar not configured (diagnostic, no hang) |
+| `MADBLOX_BLENDER_MCP_VERSION` | Pinned upstream version recorded for that install (reproducibility; unset = `BLENDER_SIDECAR_VERSION_UNPINNED` warn) |
+| `MADBLOX_BLENDER_MCP_RELEASE_URL` | Pinned upstream release URL the binary was downloaded from (config only; madblox downloads nothing) |
+| `MADBLOX_BLENDER_GENERATE_TOOL` / `MADBLOX_BLENDER_EXPORT_TOOL` | Sidecar tool names (default `generate_model` / `export_model`) |
+| `MADBLOX_BLENDER_TIMEOUT_MS` | Sidecar handshake/request timeout (default `5000`) |
 
 ## What it does
 
@@ -123,13 +136,32 @@ missing binary.
   `GET /playtest/status?sessionId=`, `POST /playtest/evidence`
   `{sessionId}`. Loopback-only like every other route; denials
   `403`, unknown studio/session `404`, harness failures `502`.
+- **Blender sidecar** (`src/blender/sidecar.ts` + `config.ts`): spawns the
+  user-installed external Blender MCP server over stdio (official SDK
+  client, same transport as the Studio broker), health-checks it
+  (`tools/list`), and shuts it down cleanly. Missing/unconfigured/broken
+  sidecars are diagnostics (`BLENDER_SIDECAR_NOT_CONFIGURED`,
+  `BLENDER_SIDECAR_MISSING`, `BLENDER_SIDECAR_NOT_RESPONDING`,
+  `BLENDER_TOOL_NOT_FOUND`) — never hangs, never throws.
+- **Asset pipeline** (`src/assets/pipeline.ts`, `openCloud.ts`):
+  prompt → gated generate → export GLB/FBX → triangle-limit check →
+  gated credential-free Open Cloud upload via Studio `open_cloud_invoke`
+  (Studio holds credentials/scopes; scopes recorded per job) →
+  moderation polling (poll-don't-retry; uploads are permanent) →
+  import check → gated `fetch_asset` insertion, with the in-place asset
+  reference recorded on the job. Per-job evidence + history retained.
+- **Asset HTTP** (in `src/httpServer.ts`): `POST /assets/jobs`
+  `{prompt, name?, format?, studioId?}` → `202` job (runs in background),
+  `GET /assets/jobs`, `GET /assets/jobs/<id>`, `POST /assets/jobs/<id>/cancel`,
+  `GET /blender/health`. Loopback-only, shared gate; the handle also
+  exposes `http.blender` / `http.assets`.
 
 ## Tool classification (official Studio MCP taxonomy, research §4.1)
 
 | Class | Tools |
 |---|---|
 | read | `list_roblox_studios`, `get_studio_state`, `search_game_tree`, `inspect_instance`, `list_place`, `script_read`, `script_search`, `script_grep`, `get_console_output`, `screen_capture`, `http_get`, `search_asset`, `wait_job_finished`, `skill` |
-| write | `multi_edit`, `execute_luau`, `start_stop_play`, `character_navigation`, `user_keyboard_input`, `user_mouse_input`, `subagent`, `generate_animation`, `generate_mesh`, `generate_material`, `generate_procedural_model`, `generate_avatar`, `insert_asset`, `upload_image`, `store_image`, `open_place`, `save_place`, `close_place`, `submit_feedback`, `open_cloud_invoke` |
+| write | `multi_edit`, `execute_luau`, `start_stop_play`, `character_navigation`, `user_keyboard_input`, `user_mouse_input`, `subagent`, `generate_animation`, `generate_mesh`, `generate_material`, `generate_procedural_model`, `generate_avatar`, `insert_asset`, `upload_image`, `store_image`, `open_place`, `save_place`, `close_place`, `submit_feedback`, `open_cloud_invoke`, `blender_generate_model`, `blender_export_model`, `generate_asset`, `upload_model`, `store_asset`, `fetch_asset` |
 | write (default) | **any unknown tool name** — a Studio-added or renamed tool can never slip through as a read |
 
 Rationale for the non-obvious write-class calls: `execute_luau` runs
@@ -228,6 +260,113 @@ mirrored by the stub. Confirm against the live helper's
 `src/playtest/session.ts`. Result-envelope parsing (console lines,
 screenshot summary) is deliberately tolerant of text/JSON/image
 content shapes.
+
+## Blender sidecar asset pipeline (issue #7)
+
+Official surface (research §4.1–4.2, §5, §6 Phase 3): Studio's MCP
+server already exposes `generate_*` / `insert_asset` / `upload_image` /
+`store_image` and, credential-free, `open_cloud_invoke` — Studio holds
+the Open Cloud credentials and per-user/per-game permission scopes, so
+the companion client never sees an API key. The official 3D-import
+workflow is: triangle-limit check → upload → **wait for moderation** →
+insert → fix scale/rotation/textures. Uploads are **permanent**
+owner/group assets, not deletable via Open Cloud — hence
+poll-don't-retry (BloxBot pattern, research §3.8/§4.2).
+
+**Licence posture (decision 004 §2 — binding).** The incumbent Blender
+MCP server (`ahujasid/mcp-for-blender`, GPL-3.0, split-`LICENSE-MIT`
+scope UNKNOWN) is **external-process only**: madblox launches/configures
+the user's unmodified, self-installed server as a separate process and
+ships **no** GPL code or text from it (or from sculta/Roqer/MifBlender).
+The pinned installer is therefore *config, not vendoring*: download the
+upstream release artifact named by `MADBLOX_BLENDER_MCP_RELEASE_URL` at
+exactly `MADBLOX_BLENDER_MCP_VERSION` yourself (verify any upstream
+hash), install it, and point `MADBLOX_BLENDER_MCP_CMD` at it
+(`describePinnedInstaller` in `src/blender/config.ts` spells out the
+steps). MifBlender remains a user-installed alternative for the same
+reason (its server licence bars modified redistribution, decision 004).
+No download is performed by madblox.
+
+**State machine** (`src/assets/pipeline.ts`, headless, per-job evidence
+and history retained):
+
+```
+queued → generating → exporting → uploading → awaiting_moderation
+       → checking_import → inserting → completed
+any active state → failed | denied | cancelled
+```
+
+- **Generate** — gated as `blender_generate_model` (write-class) through
+  the shared approval gate *before* the sidecar is touched; capped
+  retries (`maxGenerateAttempts`, default 2 total attempts).
+- **Export** — GLB/FBX via the sidecar's export tool (local conversion,
+  part of the approved generation). Triangle counts reported by either
+  sidecar step are checked against the limit **before upload**.
+- **Upload** — gated as `upload_model` (write-class), then one
+  credential-free `open_cloud_invoke` upload via Studio
+  (`StudioOpenCloudTransport`). **Attempted once**: a blind retry could
+  create a duplicate permanent asset. Required operation scopes are
+  recorded on the job (`open_cloud_invoke:upload_model`,
+  `open_cloud_invoke:get_asset_status` — surfaced labels, not keys).
+- **Moderation** — status is polled (`maxPolls` default 30,
+  `pollIntervalMs` default 5000; HTTP-wirable) and never re-uploaded.
+  Polling is part of the approved upload, so it does not re-prompt.
+  Rejection → `ASSET_MODERATION_REJECTED` (service reason surfaced);
+  still pending at cap → `ASSET_MODERATION_TIMEOUT`; unreadable →
+  `ASSET_IMPORT_FAILED`. All carry hints (check Creator Dashboard, do
+  not re-upload blindly).
+- **Limits** — over-limit counts (local, service-reported, or polled)
+  fail with `ASSET_TRIANGLE_LIMIT_EXCEEDED`; pre-upload detection means
+  no permanent asset is created. Post-upload detection notes the asset
+  is permanent and only a lower-density re-generation helps.
+- **Insert** — approved assets are inserted in place via gated
+  `fetch_asset` + Studio `insert_asset`; the resulting asset reference
+  (`assetId`, inserted flag/summary) is recorded on the job. Without an
+  inserter the reference is still recorded (insertion skipped, noted in
+  evidence).
+- **Cancel** — cooperative, checked between steps/polls
+  (`ASSET_JOB_CANCELLED`); HTTP close cancels running jobs and closes
+  the sidecar process.
+
+**HTTP**: `GET /blender/health` (sidecar state/tools/config + diagnostics;
+never hangs on a missing binary), `POST /assets/jobs` → `202` (job runs
+in background — moderation can take minutes), `GET /assets/jobs`,
+`GET /assets/jobs/<id>`, `POST /assets/jobs/<id>/cancel`. Loopback-only
+like every route; unknown job `404`, invalid create `400`, terminal-job
+cancel `409`.
+
+**Sculta decision (recorded 2026-12-11, issue #7): deferred.** Sculta
+(`wrong-nebula/sculta`, GPL-3.0 external-process per decision 004 §2,
+helper-engine licences UNKNOWN) is an external CLI candidate for
+hard-surface props. No code is written for it in this slice: adoption
+is deferred until Phase-1 metrics (real asset-job volume, generation
+failure/rejection rates, and where hard-surface props actually fail)
+justify evaluating it. Revisit with those numbers; any future use
+stays external-process only with its own licence audit.
+
+**Proven vs blocked.** Proven headlessly (`test/blender.test.ts`, fake
+Blender MCP stdio server spawned for real + scripted fake Open Cloud
+transport): happy path completes with an inserted asset reference;
+pending→approved polling completes without re-upload; moderation
+rejection and triangle-limit failures surface actionable diagnostics;
+`read_only` denies generation before the sidecar is touched and
+`approve_edits` upload-denial creates no asset; a missing sidecar
+binary is a prompt `BLENDER_SIDECAR_MISSING` diagnostic; cancel stops
+polling; the HTTP endpoints work over loopback. **Blocked/unobserved**
+(no Studio/Blender/Open Cloud account on this machine): the live
+`open_cloud_invoke` argument/return schemas, the real upstream Blender
+MCP tool names/shapes (configurable via env; defaults assumed), real
+moderation timing, and in-Studio insertion/scale fixes.
+
+**Guesses (unverified against live services):** `open_cloud_invoke`
+`{operation:"upload_model"|"get_asset_status", ...}` argument names and
+all result parsing (deliberately tolerant: structured fields, JSON
+text, plain text) mirror the documented import workflow, not observed
+wire schemas; the default triangle limit (20000, `triangleLimit`
+option) is a placeholder for the current official 3D-import limit —
+research names the check, not the number. Confirm both against live
+Studio; fixes are localised to `src/assets/openCloud.ts` /
+`src/blender/sidecar.ts`.
 
 ## Test fixture
 

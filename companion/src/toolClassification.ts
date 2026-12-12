@@ -67,6 +67,12 @@ export const TOOL_CLASSIFICATION: readonly ToolClassificationEntry[] = [
   { name: "close_place", toolClass: "write", note: "Places: closes the place (disrupts the session)." },
   { name: "submit_feedback", toolClass: "write", note: "Docs/feedback: sends data outside Studio (external side effect)." },
   { name: "open_cloud_invoke", toolClass: "write", note: "Open Cloud: publish/upload/spend-class operations via Studio-held scopes." },
+  { name: "blender_generate_model", toolClass: "write", note: "Blender sidecar (#7): prompts the external Blender MCP server to generate a model file (local side effect + compute spend)." },
+  { name: "blender_export_model", toolClass: "write", note: "Blender sidecar (#7): exports the generated model to GLB/FBX." },
+  { name: "generate_asset", toolClass: "write", note: "Generation/assets (#7): generic asset generation entry point." },
+  { name: "upload_model", toolClass: "write", note: "Open Cloud (#7): uploads a GLB/FBX model — permanent owner/group asset, publish-adjacent." },
+  { name: "store_asset", toolClass: "write", note: "Generation/assets (#7): stores an asset (permanent owner/group asset)." },
+  { name: "fetch_asset", toolClass: "write", note: "Generation/assets (#7): fetches/inserts an uploaded asset into the place (mutates the place)." },
 ];
 
 const BY_NAME = new Map(TOOL_CLASSIFICATION.map((e) => [e.name, e.toolClass]));
