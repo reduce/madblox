@@ -1,0 +1,144 @@
+# dev-loop: one prompt -> investigate -> (approve) -> edit -> headless gates
+# -> playtest, in Roblox Studio via the official Studio MCP server.
+# Schema: loops/README.md. This file is a spec for a future loop runner;
+# no runner ships with it yet.
+name: dev-loop
+description: >
+  End-to-end development loop for a Rojo-based Roblox place: verify the
+  host, investigate the open place, apply an approved edit, pass the
+  headless Rojo/Luau gates, then playtest the result in Studio. Runs
+  exactly once (max_iterations 1); a failing playtest is handed to
+  playtest-fix-loop, which owns its own bounded fix iterations.
+trigger:
+  type: manual
+  event: invoked by a user with a prompt for the currently open place or a named place/project
+inputs:
+  - name: place_path
+    type: path
+    required: false
+    default: null
+    description: >
+      Path to a .rbxl/.rbxlx place file to open in Studio, or null to use
+      the place already open in Studio. The runner must confirm the open
+      place identity before any write (see loops/README.md, trust rule).
+  - name: project_path
+    type: path
+    required: false
+    default: null
+    description: >
+      Path to the Rojo project root (directory containing default.project.json).
+      Required for the rojo-project headless gates step; when null, that step
+      is skipped and the skip is recorded in evidence, never silently passed.
+  - name: prompt
+    type: string
+    required: true
+    default: null
+    description: "User request in plain language, e.g. make this door open when touched."
+  - name: approval_mode
+    type: enum
+    required: false
+    default: approve_edits
+    allowed: [read_only, approve_edits, full_auto]
+    description: >
+      read_only = investigate and propose only, never write; approve_edits =
+      show the planned edit and wait for approval before writing;
+      full_auto = write without pausing, but log every write as evidence.
+  - name: max_fix_iterations
+    type: int
+    required: false
+    default: 5
+    description: >
+      Iteration cap handed to playtest-fix-loop if the playtest fails.
+      Bounded by that loop's own max_iterations; this loop never retries
+      the playtest-fix cycle itself.
+steps:
+  - id: doctor
+    uses: madblox-doctor
+    action: >
+      Run tools/madblox-doctor.sh and capture its full output as step
+      evidence. Exit 1 (any FAIL: Studio, StudioMCP, agent CLI, or git)
+      aborts the loop before Studio is touched. WARN lines (Rojo toolchain
+      not yet installed, optional tools) do not abort here; the gates that
+      need those tools block later instead.
+    gate: blocking
+    on_fail: abort
+  - id: open_and_verify_place
+    uses: madblox-studio-loop
+    action: >
+      Open place_path in Studio when given, otherwise confirm which place
+      is already open. Record the target studio_id and place name from
+      Studio state, and verify it matches the intended place before any
+      read-modify-write. Studio MCP tools can reach any place the user can
+      open, so the wrong-place write is the failure this step prevents.
+    gate: blocking
+    on_fail: abort
+  - id: investigate
+    uses: madblox-studio-loop
+    action: >
+      Read-only investigation for the prompt: search the game tree, inspect
+      the relevant instances, and read the scripts that own the behaviour
+      being changed. Capture the findings as evidence. No writes in this step.
+    gate: blocking
+    on_fail: abort
+  - id: approval_gate
+    uses: madblox-studio-loop
+    action: >
+      Present the planned change (target place, instances/scripts, intended
+      edit) according to approval_mode. read_only stops the loop here with a
+      proposal and verdict NOT_APPLIED. approve_edits waits for explicit user
+      approval. full_auto records the plan and proceeds without pausing.
+    gate: blocking
+    on_fail: pause_for_human
+  - id: apply_edit
+    uses: madblox-studio-loop
+    action: >
+      Apply the approved edit: script edits via Studio MCP multi_edit, or
+      file edits under project_path when the project is Rojo-synced (Rojo
+      files are the diff-able source of truth). Capture a before/after diff
+      or read-back of every changed script as evidence.
+    gate: blocking
+    on_fail: abort
+  - id: rojo_headless_gates
+    uses: madblox-rojo-project
+    action: >
+      When project_path is set, run the no-Studio gates: rojo build, then
+      stylua --check over the project Luau sources. First failure aborts;
+      capture each command output as evidence. Skip only when project_path
+      is null (recorded as SKIPPED, not PASS).
+    gate: blocking
+    on_fail: abort
+  - id: luau_quality_gate
+    uses: madblox-luau-quality
+    action: >
+      Type/lint judgement over the changed Luau: generate the Rojo sourcemap
+      and run luau-lsp analyze against it, and confirm the edit follows the
+      conventions in the madblox-luau-quality skill. Any error-severity
+      finding on changed code aborts the loop before playtest.
+    gate: blocking
+    on_fail: abort
+  - id: playtest_and_judge
+    uses: madblox-playtest-debug
+    action: >
+      Start play in Studio, exercise the changed behaviour, and judge the
+      result against the prompt's acceptance criteria using captured
+      screenshots and console output. PASS completes the loop. FAIL stops
+      this loop and hands off to playtest-fix-loop with inputs place_path,
+      project_path, prompt, approval_mode, and max_fix_iterations; the
+      failure evidence (screenshot, logs, expected vs actual) is attached
+      to the handoff, not re-derived.
+    gate: blocking
+    on_fail: report_and_stop
+  - id: save_and_report
+    uses: madblox-studio-loop
+    action: >
+      Save the place (Studio MCP save_place only; this loop never publishes)
+      and emit the run report: verdict, per-step evidence paths, the diff of
+      what changed, and any skipped gates named explicitly.
+    gate: blocking
+    on_fail: abort
+stop_conditions:
+  - "playtest verdict PASS and the place saved (success)"
+  - "approval denied, or approval_mode read_only reached the approval gate (report proposal, no writes)"
+  - "any blocking gate fails (abort with that step's evidence)"
+  - "max_iterations exhausted (single pass only; playtest-fix-loop owns retries)"
+max_iterations: 1

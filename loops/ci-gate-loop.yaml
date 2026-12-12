@@ -1,0 +1,107 @@
+# ci-gate-loop: the no-Studio gates, runnable headless (locally or in CI).
+# Every step is a blocking gate from the PR #10 contract, run inside
+# devkit-template/. NOTE: devkit-template/ does not exist on main at the
+# time of writing; it lands via PR #10, which was unmerged when this file
+# was written. Until PR #10 merges, this loop is a spec for that template,
+# not a runnable loop.
+# Schema: loops/README.md. Spec only; no runner ships with this file yet.
+name: ci-gate-loop
+description: >
+  Headless quality gates for the Dev Kit template: install pinned tools,
+  install Wally packages, build the place with Rojo, check formatting with
+  StyLua, then generate the sourcemap and type-check with luau-lsp. No
+  Roblox Studio and no Studio MCP involved; the doctor step is advisory
+  precisely because Studio FAILs are expected and irrelevant here.
+trigger:
+  type: pr
+  event: >
+    pull request opened, synchronized, or reopened (gates must pass before
+    merge), or manual dispatch against a chosen ref
+inputs:
+  - name: project_path
+    type: path
+    required: false
+    default: devkit-template
+    description: >
+      Directory holding the Rojo project template under test. Defaults to
+      devkit-template/ (lands via PR #10, unmerged at time of writing).
+  - name: ref
+    type: string
+    required: false
+    default: null
+    description: >
+      Git ref (branch, SHA, or PR head) to check out before running gates,
+      or null to use the current checkout. Recorded in evidence.
+  - name: evidence_dir
+    type: path
+    required: false
+    default: ci-gate-evidence
+    description: >
+      Directory for per-step command logs and generated artifacts (built
+      place, sourcemap). Created by the runner if absent.
+steps:
+  - id: doctor_advisory
+    uses: madblox-doctor
+    action: >
+      Run tools/madblox-doctor.sh for the record (toolchain presence in the
+      environment). ADVISORY ONLY in this loop: FAIL lines for studio-app,
+      studio-mcp, and agent-cli are expected on a headless machine and must
+      never block the gates below. The gates themselves are the blockers.
+    gate: advisory
+    on_fail: continue
+  - id: rokit_install
+    uses: rokit
+    action: >
+      In project_path, run `rokit install` to install the tools pinned in
+      rokit.toml (rojo, stylua, luau-lsp, wally, and any others the template
+      pins). Capture stdout/stderr and the resolved tool versions as evidence.
+    gate: blocking
+    on_fail: abort
+  - id: wally_install
+    uses: wally
+    action: >
+      In project_path, run `wally install` to install the packages pinned in
+      wally.toml/wally.lock into Packages/ (and ServerPackages/). Capture
+      the resolved package list as evidence.
+    gate: blocking
+    on_fail: abort
+  - id: rojo_build
+    uses: rojo
+    action: >
+      In project_path, run `rojo build` against the project's
+      default.project.json, writing the built place file into evidence_dir.
+      A non-zero exit means the merged tree does not build a place: abort.
+    gate: blocking
+    on_fail: abort
+  - id: stylua_check
+    uses: stylua
+    action: >
+      In project_path, run `stylua --check .` over the project's Luau
+      sources (respecting the template's stylua.toml if present). Any diff
+      is a failure; capture the list of unformatted files as evidence.
+      Fixing formatting is a local edit, never an auto-fix inside this loop.
+    gate: blocking
+    on_fail: abort
+  - id: rojo_sourcemap
+    uses: rojo
+    action: >
+      In project_path, generate the typechecker's view of the project tree
+      with `rojo sourcemap` (output sourcemap.json in evidence_dir, or the
+      project root if luau-lsp is configured to read it there). The
+      sourcemap is an artifact of the next step, not a checked-in file.
+    gate: blocking
+    on_fail: abort
+  - id: luau_lsp_analyze
+    uses: luau-lsp
+    action: >
+      In project_path, run `luau-lsp analyze` against the generated
+      sourcemap. Any error-severity diagnostic fails the gate; warnings are
+      captured as evidence and reported but do not fail the loop unless the
+      template's luau-lsp config escalates them.
+    gate: blocking
+    on_fail: abort
+stop_conditions:
+  - "all blocking gates pass (success; evidence_dir holds logs, built place, and sourcemap)"
+  - "first blocking gate failure (abort; no later gate runs, so a red build is never masked by later green steps)"
+  - "max_iterations exhausted (single pass only; fix the PR and trigger a new run)"
+max_iterations: 1

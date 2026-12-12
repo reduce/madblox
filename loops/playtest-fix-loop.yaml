@@ -1,0 +1,139 @@
+# playtest-fix-loop: bounded playtest -> capture -> diagnose -> fix -> retest.
+# One entry in steps[] is ONE iteration body; the runner repeats it until a
+# step reports PASS or max_iterations is exhausted (see loops/README.md).
+# Schema: loops/README.md. Spec only; no runner ships with this file yet.
+name: playtest-fix-loop
+description: >
+  Fix loop for a failing playtest: run the scenario in Studio, capture a
+  screenshot and console logs, diagnose the root cause, apply the smallest
+  approved fix, re-run the headless gates, and repeat. Bounded to
+  max_iterations (default 5) fix iterations; on exhaustion it reports the
+  evidence and stops -- it never loops forever.
+trigger:
+  type: invoked_by_loop
+  event: "dev-loop playtest_and_judge returned FAIL, or a user invokes it directly with a scenario"
+inputs:
+  - name: place_path
+    type: path
+    required: false
+    default: null
+    description: >
+      Path to a .rbxl/.rbxlx place file to open in Studio, or null for the
+      place already open. The runner must confirm place identity before
+      every iteration's writes.
+  - name: project_path
+    type: path
+    required: false
+    default: null
+    description: >
+      Rojo project root for the headless recheck step. When null that step
+      is SKIPPED and recorded, never silently passed.
+  - name: scenario
+    type: string
+    required: true
+    default: null
+    description: >
+      What the playtest does, reproducibly, e.g. "join, walk to BuyButton,
+      click it, observe coin balance".
+  - name: expected_result
+    type: string
+    required: true
+    default: null
+    description: >
+      Observable acceptance result, e.g. "balance decreases by exactly the
+      item price". Diagnosis compares actual behaviour against this text.
+  - name: approval_mode
+    type: enum
+    required: false
+    default: approve_edits
+    allowed: [read_only, approve_edits, full_auto]
+    description: >
+      read_only = diagnose and report only, never edit (loop stops after
+      the first diagnosis); approve_edits = wait for approval before each
+      fix; full_auto = apply fixes without pausing, logging every write.
+      A read_only or denied-approval stop is a report, not a retry.
+  - name: max_fix_iterations
+    type: int
+    required: false
+    default: 5
+    description: >
+      Fix-iteration cap for this run; mirrors the top-level max_iterations
+      default. The runner must never exceed the resolved cap, and any
+      caller-supplied value is recorded in evidence as the cap in force.
+steps:
+  - id: run_playtest
+    uses: madblox-playtest-debug
+    action: >
+      Start play in Studio and perform the scenario (character navigation,
+      keyboard/mouse input via Studio MCP as the scenario needs). Distinguish
+      a harness ERROR (play never started, Studio gone, input tool failed)
+      from a test FAIL: ERROR aborts this loop immediately, because fixing
+      game code cannot repair a broken harness.
+    gate: blocking
+    on_fail: abort
+  - id: capture_evidence
+    uses: madblox-playtest-debug
+    action: >
+      Capture a screenshot of the end state and the full console output for
+      this iteration, stored under an evidence path naming the loop,
+      iteration number, and step id (e.g. playtest-fix-loop/iter-2/capture_evidence.png).
+      Diagnosis must work from this captured evidence, not from a re-run.
+    gate: blocking
+    on_fail: abort
+  - id: evaluate_verdict
+    uses: madblox-playtest-debug
+    action: >
+      Judge actual behaviour against expected_result. PASS satisfies the
+      loop's stop condition: the loop ends in success before diagnose runs.
+      FAIL falls through to diagnosis within the same iteration (the fix is
+      attempted in this iteration, not the next). The verdict and the
+      expected-vs-actual comparison are evidence.
+    gate: blocking
+    on_fail: fallthrough
+  - id: diagnose
+    uses: madblox-playtest-debug
+    action: >
+      Root-cause the failure from the captured screenshot/logs: locate the
+      owning script/instance (script search/grep/read via Studio MCP), and
+      state one concrete hypothesis naming the code to change. If the
+      evidence does not support a diagnosis, stop and report -- do not
+      guess-edit. In read_only mode this is the last step before reporting.
+    gate: blocking
+    on_fail: report_and_stop
+  - id: apply_fix
+    uses: madblox-studio-loop
+    action: >
+      Apply the smallest change that addresses the diagnosed cause,
+      honouring approval_mode (pause_for_human when approve_edits has not
+      pre-approved this fix; in read_only mode the runner records this step
+      SKIPPED_READ_ONLY and goes to stop_and_report). Edit via Studio MCP
+      multi_edit, or via files under project_path for Rojo-synced projects.
+      Capture before/after read-back or diff as evidence; read the fix back
+      before moving on.
+    gate: blocking
+    on_fail: abort
+  - id: headless_recheck
+    uses: madblox-rojo-project
+    action: >
+      Cheap no-Studio recheck before spending another playtest: rojo build
+      and stylua --check (when project_path is set). A failure here counts
+      as this iteration spent; the next iteration re-diagnoses from fresh
+      evidence rather than assuming the fix landed correctly.
+    gate: blocking
+    on_fail: next_iteration
+  - id: stop_and_report
+    uses: madblox-playtest-debug
+    action: >
+      Stop play in Studio. If iterations remain, the runner starts the next
+      iteration at run_playtest. If this was the final iteration, stop the
+      loop and report: every iteration's verdict, screenshot, logs,
+      diagnosis, and diff, ending with an explicit EXHAUSTED verdict --
+      the failure is handed back to a human, not retried silently.
+    gate: none
+    on_fail: report_and_stop
+stop_conditions:
+  - "evaluate_verdict returns PASS (success, fix loop ends immediately)"
+  - "max_iterations exhausted without PASS (report EXHAUSTED with all iteration evidence; never loop forever)"
+  - "harness ERROR in run_playtest, or any blocking abort (report ABORTED with evidence)"
+  - "diagnosis impossible from captured evidence, read_only mode, or approval denied (report and stop)"
+max_iterations: 5
