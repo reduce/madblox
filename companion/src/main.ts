@@ -1,6 +1,7 @@
 import { join } from "node:path";
-import { app, BrowserWindow, ipcMain } from "electron";
-import { StudioMcpBroker } from "./broker";
+import { app, BrowserWindow, dialog, ipcMain } from "electron";
+import { BrokerNotReadyError, DEFAULT_TIMEOUT_MS, parseBrokerTimeoutMs, StudioMcpBroker } from "./broker";
+import { parseCommandLine } from "./commandLine";
 import { startBrokerHttpServer, studioInsertAsset, type BrokerHttpHandle } from "./httpServer";
 import { BlenderSidecar } from "./blender/sidecar";
 import { StudioOpenCloudTransport } from "./assets/openCloud";
@@ -22,18 +23,55 @@ import { providerFromEnv, providerNotConfiguredDiagnostic } from "./providers";
 
 const DEFAULT_PORT = 43117;
 
-function brokerFromEnv(): StudioMcpBroker {
+function brokerFromEnv(): { broker: StudioMcpBroker; diagnostics: Diagnostic[] } {
+  const parsedTimeout = parseBrokerTimeoutMs(process.env.MADBLOX_BROKER_TIMEOUT_MS);
+  const timeoutOpt = parsedTimeout.timeoutMs ? { requestTimeoutMs: parsedTimeout.timeoutMs } : {};
+  const diagnostics: Diagnostic[] = parsedTimeout.diagnostic ? [parsedTimeout.diagnostic] : [];
   const cmdLine = process.env.MADBLOX_STUDIO_MCP_CMD;
   if (cmdLine && cmdLine.trim().length > 0) {
-    const parts = cmdLine.trim().split(/\s+/);
-    return new StudioMcpBroker({ command: parts[0], args: parts.slice(1) });
+    const parsed = parseCommandLine(cmdLine);
+    if (parsed.error || parsed.parts.length === 0) {
+      diagnostics.push({
+        code: "MADBLOX_STUDIO_MCP_CMD_PARSE_FAILED",
+        severity: "error",
+        message: `MADBLOX_STUDIO_MCP_CMD could not be parsed: ${parsed.error ?? "no command produced"}`,
+        hint: "Fix the quoting in MADBLOX_STUDIO_MCP_CMD (quote paths containing spaces), or prefer MADBLOX_STUDIO_MCP_PATH for a spaced helper path.",
+      });
+      return { broker: new StudioMcpBroker({ ...timeoutOpt }), diagnostics };
+    }
+    return {
+      broker: new StudioMcpBroker({ command: parsed.parts[0], args: parsed.parts.slice(1), ...timeoutOpt }),
+      diagnostics,
+    };
   }
-  return new StudioMcpBroker();
+  return { broker: new StudioMcpBroker({ ...timeoutOpt }), diagnostics };
 }
 
 function requestedPort(): number {
-  const raw = Number(process.env.MADBLOX_BROKER_PORT);
-  return Number.isInteger(raw) && raw >= 0 && raw <= 65535 ? raw : DEFAULT_PORT;
+  return parseRequestedPort().port;
+}
+
+function parseRequestedPort(): { port: number; diagnostic: Diagnostic | null } {
+  const raw = process.env.MADBLOX_BROKER_PORT;
+  if (raw === undefined) {
+    return { port: DEFAULT_PORT, diagnostic: null };
+  }
+  const trimmed = raw.trim();
+  if (/^\d+$/.test(trimmed)) {
+    const port = Number(trimmed);
+    if (port >= 0 && !(port > 65535)) {
+      return { port, diagnostic: null };
+    }
+  }
+  return {
+    port: DEFAULT_PORT,
+    diagnostic: {
+      code: "PORT_INVALID",
+      severity: "error",
+      message: `MADBLOX_BROKER_PORT "${raw}" is not a valid port (expected an integer 0-65535).`,
+      hint: "Unset MADBLOX_BROKER_PORT for the default 43117, or set it to an integer 0-65535 that is already free, then restart the companion.",
+    },
+  };
 }
 
 let broker: StudioMcpBroker | null = null;
@@ -41,30 +79,53 @@ let httpHandle: BrokerHttpHandle | null = null;
 let extraDiagnostics: Diagnostic[] = [];
 let mainWindow: BrowserWindow | null = null;
 let gate: ApprovalGate | null = null;
-const pendingApprovals = new Map();
+const pendingApprovals = new Map<string, PendingApproval>();
 let approvalSeq = 0;
+interface PendingApproval {
+  id: string;
+  request: ApprovalRequest;
+  resolve: (allowed: boolean) => void;
+  timer?: NodeJS.Timeout;
+}
+let activeApproval: PendingApproval | null = null;
+const approvalQueue: PendingApproval[] = [];
 
-const requestApprovalFromRenderer: ApprovalCallback = (request) => {
-  if (!mainWindow) {
-    return Promise.resolve(false);
-  }
-  const id = String(++approvalSeq);
-  return new Promise(function (resolve) {
-    pendingApprovals.set(id, resolve);
-    mainWindow?.webContents.send("chat:approval-request", {
-      id,
-      toolName: request.toolName,
-      toolClass: request.toolClass,
-      summary: request.summary ?? "",
-      timeoutMs: request.timeoutMs,
-    });
-    setTimeout(function () {
-      if (pendingApprovals.delete(id)) {
-        resolve(false);
-      }
-    }, request.timeoutMs + 1000);
+function pumpApprovals(): void {
+  if (activeApproval || approvalQueue.length === 0 || !mainWindow) return;
+  const pending = approvalQueue.shift() as PendingApproval;
+  activeApproval = pending;
+  pendingApprovals.set(pending.id, pending);
+  mainWindow.webContents.send("chat:approval-request", {
+    id: pending.id,
+    toolName: pending.request.toolName,
+    toolClass: pending.request.toolClass,
+    summary: pending.request.summary ?? "",
+    timeoutMs: pending.request.timeoutMs,
   });
-};
+  pending.timer = setTimeout(function () {
+    expireApproval(pending.id);
+  }, pending.request.timeoutMs + 1000);
+}
+
+function expireApproval(id: string): void {
+  if (!activeApproval || activeApproval.id !== id) return;
+  const pending = activeApproval;
+  activeApproval = null;
+  pendingApprovals.delete(id);
+  pending.resolve(false);
+  pumpApprovals();
+}
+
+const requestApprovalFromRenderer: ApprovalCallback = (request) =>
+  new Promise(function (resolve) {
+    if (!mainWindow) {
+      resolve(false);
+      return;
+    }
+    const id = String(++approvalSeq);
+    approvalQueue.push({ id, request, resolve });
+    pumpApprovals();
+  });
 
 function withExtra(diagnostics: Diagnostic[]): Diagnostic[] {
   return [...diagnostics, ...extraDiagnostics];
@@ -75,13 +136,12 @@ async function refreshSnapshot(): Promise<Record<string, unknown>> {
   let tools: unknown = [];
   let toolsError: string | null = null;
   try {
-    await active.refreshSessions();
-  } catch {
-    // Diagnostics (in the snapshot) carry the actionable reason.
-  }
-  try {
-    tools = await active.listTools(true);
+    // DS-3: sessions + tools under one outer deadline in the broker.
+    const refreshed = await active.refreshAll();
+    tools = refreshed.tools;
   } catch (error) {
+    // Diagnostics (in the snapshot) carry the actionable reason; the
+    // registry keeps whatever sessions the first leg managed to load.
     toolsError = error instanceof Error ? error.message : String(error);
   }
   return {
@@ -134,7 +194,8 @@ function registerIpc(): void {
   });
   ipcMain.handle("broker:select", (_event, studioId: unknown) => {
     const active = broker as StudioMcpBroker;
-    if (typeof studioId !== "string" || !active.selectSession(studioId)) {
+    const trimmedStudioId = typeof studioId === "string" ? studioId.trim() : studioId;
+    if (typeof trimmedStudioId !== "string" || !active.selectSession(trimmedStudioId)) {
       return {
         ok: false,
         selectedStudioId: active.registry.selectedId(),
@@ -143,7 +204,7 @@ function registerIpc(): void {
           {
             code: "UNKNOWN_STUDIO_ID",
             severity: "error" as const,
-            message: `No open Studio session with studio_id "${String(studioId)}".`,
+            message: `No open Studio session with studio_id "${String(trimmedStudioId)}".`,
             hint: "Refresh sessions and pick a listed studio_id; never guess an id.",
           },
         ]),
@@ -166,14 +227,22 @@ function registerIpc(): void {
     return { ok: true, approvalMode: gate?.mode ?? null };
   });
   ipcMain.handle("chat:approval-decision", (_event, id: unknown, allowed: unknown) => {
-    if (typeof id === "string") {
-      const resolvePending = pendingApprovals.get(id);
-      if (resolvePending) {
-        pendingApprovals.delete(id);
-        resolvePending(allowed === true);
-      }
+    const pending = typeof id === "string" ? pendingApprovals.get(id) : undefined;
+    if (!pending || !activeApproval || activeApproval.id !== pending.id) {
+      const diagnostic: Diagnostic = {
+        code: "APPROVAL_STALE_OR_UNKNOWN",
+        severity: "error",
+        message: `Approval decision refused: prompt "${String(id)}" is stale or unknown (already decided, timed out, or never shown); the decision was not applied.`,
+        hint: "Decide the prompt currently on screen; if it timed out denied, re-propose the tool call and approve the fresh prompt.",
+      };
+      return { ok: false, code: diagnostic.code, diagnostic, diagnostics: [diagnostic] };
     }
-    return { ok: true };
+    activeApproval = null;
+    pendingApprovals.delete(pending.id);
+    clearTimeout(pending.timer);
+    pending.resolve(allowed === true);
+    pumpApprovals();
+    return { ok: true, applied: true };
   });
   ipcMain.handle("explorer:tree", async () => {
     const active = broker as StudioMcpBroker;
@@ -214,11 +283,30 @@ function registerIpc(): void {
     if (!provider || !gate) {
       return { providerText: "", steps: [], diagnostics: [providerNotConfiguredDiagnostic()] };
     }
-    let availableTools: string[] = [];
+    let availableTools: string[];
     try {
       availableTools = (await active.listTools()).map((t) => t.name);
-    } catch {
-      availableTools = [];
+    } catch (error) {
+      const cause = error instanceof BrokerNotReadyError
+        ? error.diagnostic
+        : {
+            code: "TOOLS_LIST_FAILED",
+            severity: "error" as const,
+            message: `Could not list Studio MCP tools (${error instanceof Error ? error.message : String(error)}).`,
+            hint: "Check Studio MCP is running with a place open, then refresh the broker and resend.",
+          };
+      return {
+        providerText: "",
+        steps: [],
+        diagnostics: [
+          {
+            ...cause,
+            message: `Chat turn was not run: running it tool-less would mislead. ${cause.message}`,
+            hint: `${cause.hint} Refresh broker diagnostics, fix the cause above, then resend your prompt.`,
+          },
+          ...withExtra(active.diagnostics()),
+        ],
+      };
     }
     const studioId = active.registry.selectedId();
     return runChatTurn({
@@ -250,17 +338,41 @@ function createWindow(): BrowserWindow {
     if (mainWindow === win) {
       mainWindow = null;
     }
-    for (const resolvePending of pendingApprovals.values()) {
-      resolvePending(false);
+    for (const pending of [...pendingApprovals.values(), ...approvalQueue]) {
+      clearTimeout(pending.timer);
+      pending.resolve(false);
     }
     pendingApprovals.clear();
+    approvalQueue.length = 0;
+    activeApproval = null;
+    pumpApprovals();
   });
-  void win.loadFile(join(__dirname, "..", "..", "renderer", "index.html"));
+  const rendererPath = join(__dirname, "..", "..", "renderer", "index.html");
+  win.loadFile(rendererPath).catch((error: unknown) => {
+    const detail = error instanceof Error ? error.message : String(error);
+    console.error(`madblox companion failed to load renderer (${rendererPath}): ${detail}`);
+    try {
+      dialog.showErrorBox(
+        "madblox companion failed to load",
+        `The companion window could not load its renderer.\n\nFile: ${rendererPath}\nError: ${detail}\n\nReinstall/rebuild the companion, then relaunch.`,
+      );
+    } catch {
+      // Dialog unavailable (headless/no display); the log line above stands.
+    }
+  });
   return win;
 }
 
 async function startBrokerStack(): Promise<void> {
-  broker = brokerFromEnv();
+  const portDiagnostic = parseRequestedPort().diagnostic;
+  if (portDiagnostic) {
+    extraDiagnostics = [...extraDiagnostics, portDiagnostic];
+  }
+  const brokerStack = brokerFromEnv();
+  broker = brokerStack.broker;
+  if (brokerStack.diagnostics.length > 0) {
+    extraDiagnostics = [...extraDiagnostics, ...brokerStack.diagnostics];
+  }
   await broker.start();
   const activeBroker = broker;
   try {
@@ -302,6 +414,7 @@ async function startBrokerStack(): Promise<void> {
     const message = error instanceof Error ? error.message : String(error);
     const inUse = /EADDRINUSE/i.test(message);
     extraDiagnostics = [
+      ...extraDiagnostics,
       {
         code: inUse ? "PORT_IN_USE" : "HTTP_START_FAILED",
         severity: "error",
@@ -319,8 +432,23 @@ async function startBrokerStack(): Promise<void> {
 
 app.whenReady().then(
   async () => {
-    await startBrokerStack();
-    createWindow();
+    try {
+      await startBrokerStack();
+      createWindow();
+    } catch (error) {
+      const detail = error instanceof Error ? error.message : String(error);
+      console.error("madblox companion failed to start:", error);
+      try {
+        dialog.showErrorBox(
+          "madblox companion failed to start",
+          `Startup failed: ${detail}\n\nCheck the companion log, then relaunch.`,
+        );
+      } catch {
+        // Dialog unavailable; the log line above stands.
+      }
+      app.quit();
+      return;
+    }
     app.on("activate", () => {
       if (BrowserWindow.getAllWindows().length === 0) {
         createWindow();
@@ -329,6 +457,15 @@ app.whenReady().then(
   },
   (error: unknown) => {
     console.error("madblox companion failed to start:", error);
+    try {
+      dialog.showErrorBox(
+        "madblox companion failed to start",
+        `Startup failed: ${error instanceof Error ? error.message : String(error)}`,
+      );
+    } catch {
+      // Dialog unavailable; the log line above stands.
+    }
+    app.quit();
   },
 );
 
@@ -338,15 +475,39 @@ app.on("window-all-closed", () => {
   }
 });
 
-app.on("before-quit", () => {
+let quitCleanupDone = false;
+app.on("before-quit", (event) => {
+  if (quitCleanupDone || (!httpHandle && !broker)) {
+    return;
+  }
+  // DS-2: hold quit until cleanup settles, but never past the bound —
+  // on expiry quit anyway and say so, instead of hanging the app.
+  event.preventDefault();
   void (async () => {
-    if (httpHandle) {
-      await httpHandle.close().catch(() => undefined);
-      httpHandle = null;
+    const cleanup = (async () => {
+      if (httpHandle) {
+        await httpHandle.close().catch(() => undefined);
+        httpHandle = null;
+      }
+      if (broker) {
+        await broker.stop().catch(() => undefined);
+        broker = null;
+      }
+    })();
+    let timer: NodeJS.Timeout | undefined;
+    const expired = await Promise.race([
+      cleanup.then(() => false),
+      new Promise<boolean>((resolve) => {
+        timer = setTimeout(() => resolve(true), DEFAULT_TIMEOUT_MS);
+      }),
+    ]);
+    clearTimeout(timer);
+    if (expired) {
+      console.error(
+        `[madblox] quit cleanup did not finish within ${DEFAULT_TIMEOUT_MS}ms; quitting anyway (a wedged helper/socket may be orphaned).`,
+      );
     }
-    if (broker) {
-      await broker.stop().catch(() => undefined);
-      broker = null;
-    }
+    quitCleanupDone = true;
+    app.quit();
   })();
 });

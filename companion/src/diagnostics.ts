@@ -1,4 +1,4 @@
-import { accessSync, constants, existsSync, statSync } from "node:fs";
+import { accessSync, constants, statSync } from "node:fs";
 import { homedir } from "node:os";
 import { join } from "node:path";
 
@@ -43,6 +43,14 @@ export interface HostProbe {
   studioAppExists: boolean;
   helperMtimeMs?: number;
   studioAppMtimeMs?: number;
+  /** Non-ENOENT errno (EACCES/ELOOP/...) when probing the helper path. */
+  helperProbeError?: string;
+  /** Non-ENOENT errno (EACCES/ELOOP/...) when probing the Studio app path. */
+  studioProbeError?: string;
+  /** Errno from a failed X_OK access on a statted helper file (e.g. EACCES). */
+  helperAccessError?: string;
+  /** True when the helper file changed identity between stat and re-stat. */
+  helperChangedDuringProbe?: boolean;
 }
 
 export const STUDIO_MCP_PATH_ENV = "MADBLOX_STUDIO_MCP_PATH";
@@ -93,13 +101,62 @@ export function studioAppCandidates(
   return [];
 }
 
-function isExecutable(path: string): boolean {
+/** errno code from a thrown fs error, when it carries one. */
+export function errnoCode(error: unknown): string | undefined {
+  if (error !== null && typeof error === "object" && "code" in error) {
+    const code = error.code;
+    if (typeof code === "string" && code.length > 0) return code;
+  }
+  return undefined;
+}
+
+interface PathProbe {
+  exists: boolean;
+  executable: boolean;
+  /** Non-ENOENT errno when the path could not be probed (EACCES, ELOOP, ...). */
+  errorCode?: string;
+  /** Errno from a failed X_OK access on a successfully statted file. */
+  accessErrorCode?: string;
+  /** True when file identity changed between stat and the post-access re-stat. */
+  changedDuringProbe?: boolean;
+}
+
+function probePath(path: string): PathProbe {
+  let before;
+  try {
+    before = statSync(path);
+  } catch (error) {
+    const code = errnoCode(error);
+    if (code && code !== "ENOENT") {
+      return { exists: false, executable: false, errorCode: code };
+    }
+    return { exists: false, executable: false };
+  }
+  if (!before.isFile()) return { exists: true, executable: false };
+  let accessErrorCode: string | undefined;
   try {
     accessSync(path, constants.X_OK);
-    return true;
-  } catch {
-    return false;
+  } catch (error) {
+    accessErrorCode = errnoCode(error);
   }
+  try {
+    const after = statSync(path);
+    if (
+      !after.isFile() ||
+      after.dev !== before.dev ||
+      after.ino !== before.ino ||
+      after.mtimeMs !== before.mtimeMs ||
+      after.size !== before.size
+    ) {
+      return { exists: true, executable: false, changedDuringProbe: true, ...(accessErrorCode ? { accessErrorCode } : {}) };
+    }
+  } catch {
+    return { exists: true, executable: false, changedDuringProbe: true, ...(accessErrorCode ? { accessErrorCode } : {}) };
+  }
+  if (accessErrorCode) {
+    return { exists: true, executable: false, accessErrorCode };
+  }
+  return { exists: true, executable: true };
 }
 
 function mtimeMs(path: string): number | undefined {
@@ -115,38 +172,60 @@ export function probeHost(
   platform: string = process.platform,
   homeDir: string = homedir(),
 ): HostProbe {
-  const overridePath = env[STUDIO_MCP_PATH_ENV] || null;
+  const overrideRaw = env[STUDIO_MCP_PATH_ENV];
+  const overridePath = overrideRaw && overrideRaw.trim().length > 0 ? overrideRaw.trim() : null;
 
   let helperPath: string | null = null;
   let helperExists = false;
   let helperExecutable = false;
+  let helperProbeError: string | undefined;
+  let helperAccessError: string | undefined;
+  let helperChangedDuringProbe = false;
   if (overridePath) {
     helperPath = overridePath;
-    helperExists = existsSync(overridePath);
-    helperExecutable = helperExists && isExecutable(overridePath);
+    const probed = probePath(overridePath);
+    helperExists = probed.exists;
+    helperExecutable = probed.executable;
+    helperProbeError = probed.errorCode;
+    helperAccessError = probed.accessErrorCode;
+    helperChangedDuringProbe = probed.changedDuringProbe === true;
   } else {
     const candidates = helperCandidates(platform, env, homeDir);
     helperPath = candidates[0] ?? null;
     for (const candidate of candidates) {
-      if (existsSync(candidate)) {
+      const probed = probePath(candidate);
+      if (probed.exists) {
         helperPath = candidate;
         helperExists = true;
-        helperExecutable = isExecutable(candidate);
+        helperExecutable = probed.executable;
+        helperProbeError = probed.errorCode;
+        helperAccessError = probed.accessErrorCode;
+        helperChangedDuringProbe = probed.changedDuringProbe === true;
         break;
+      }
+      if (probed.errorCode && !helperProbeError) {
+        helperPath = candidate;
+        helperProbeError = probed.errorCode;
       }
     }
   }
 
   let studioAppPath: string | null = null;
   let studioAppExists = false;
+  let studioProbeError: string | undefined;
   for (const candidate of studioAppCandidates(platform, env, homeDir)) {
     if (studioAppPath === null) {
       studioAppPath = candidate;
     }
-    if (existsSync(candidate)) {
+    const probed = probePath(candidate);
+    if (probed.exists) {
       studioAppPath = candidate;
       studioAppExists = true;
+      studioProbeError = probed.errorCode;
       break;
+    }
+    if (probed.errorCode && !studioProbeError) {
+      studioProbeError = probed.errorCode;
     }
   }
 
@@ -158,6 +237,10 @@ export function probeHost(
     helperExecutable,
     studioAppPath,
     studioAppExists,
+    ...(helperProbeError ? { helperProbeError } : {}),
+    ...(studioProbeError ? { studioProbeError } : {}),
+    ...(helperAccessError ? { helperAccessError } : {}),
+    ...(helperChangedDuringProbe ? { helperChangedDuringProbe } : {}),
   };
   if (helperPath && helperExists) {
     probe.helperMtimeMs = mtimeMs(helperPath);
@@ -173,6 +256,31 @@ export function probeHost(
  * actionable hint; none of these require spawning the helper.
  */
 export function hostDiagnostics(probe: HostProbe): Diagnostic[] {
+  if (probe.helperChangedDuringProbe) {
+    const path = probe.helperPath ?? probe.overridePath ?? "(unknown helper path)";
+    return [
+      {
+        code: "HELPER_CHANGED_DURING_PROBE",
+        severity: "error",
+        message: `Studio MCP helper at ${path} changed while it was being probed (file replaced during stat/access).`,
+        hint: "The helper likely changed under us (e.g. a Studio update replacing it); refresh to re-probe the current file before spawning.",
+        path,
+      },
+    ];
+  }
+  if (probe.helperProbeError) {
+    const path = probe.helperPath ?? probe.overridePath ?? "(unknown helper path)";
+    return [
+      {
+        code: "HELPER_INACCESSIBLE",
+        severity: "error",
+        message: `Studio MCP helper at ${path} exists but could not be accessed (${probe.helperProbeError}). This is a permissions/path problem, not a missing helper.`,
+        hint: `Check read/execute permission on every directory leading to ${path} (and parent folders such as ~/Applications), replace a symlink loop at that path, and on macOS confirm the folder is not TCC-protected; then refresh. Errno: ${probe.helperProbeError}.`,
+        path,
+      },
+    ];
+  }
+
   if (probe.helperPath && probe.helperExists && probe.helperExecutable) {
     return [
       {
@@ -186,12 +294,14 @@ export function hostDiagnostics(probe: HostProbe): Diagnostic[] {
   }
 
   if (probe.helperPath && probe.helperExists && !probe.helperExecutable) {
+    const errnoNote = probe.helperAccessError ? ` (${probe.helperAccessError})` : "";
+    const errnoHint = probe.helperAccessError ? ` The access errno ${probe.helperAccessError} distinguishes a permission problem from a missing file; restore execute permission (e.g. chmod +x) first.` : "";
     return [
       {
         code: "HELPER_NOT_EXECUTABLE",
         severity: "error",
-        message: `Studio MCP helper exists but is not executable: ${probe.helperPath}.`,
-        hint: "Update or reinstall Roblox Studio (latest) so the helper is restored, then refresh. Re-check the official path at https://create.roblox.com/docs/studio/mcp",
+        message: `Studio MCP helper exists but is not executable${errnoNote}: ${probe.helperPath}.`,
+        hint: `Restore execute permission on the helper, or update/reinstall Roblox Studio (latest) so the helper is restored, then refresh.${errnoHint} Re-check the official path at https://create.roblox.com/docs/studio/mcp`,
         path: probe.helperPath,
       },
     ];
@@ -232,6 +342,19 @@ export function hostDiagnostics(probe: HostProbe): Diagnostic[] {
       },
     ];
   }
+  if (probe.studioProbeError) {
+    const path = probe.studioAppPath ?? "(unknown Studio path)";
+    return [
+      {
+        code: "STUDIO_INACCESSIBLE",
+        severity: "error",
+        message: `Roblox Studio at ${path} could not be accessed (${probe.studioProbeError}). This is a permissions/path problem, not a missing install.`,
+        hint: `Check read/execute permission on every directory leading to ${path}, replace a symlink loop there, and on macOS confirm the folder is not TCC-protected; then refresh. Errno: ${probe.studioProbeError}.`,
+        path,
+      },
+    ];
+  }
+
 
   return [
     {

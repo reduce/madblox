@@ -168,6 +168,24 @@ function isMissingBinaryError(error: unknown): boolean {
   return /ENOENT|not found|no such file|spawn .* failed/i.test(message);
 }
 
+function withTimeout<T>(promise: Promise<T>, timeoutMs: number, label: string): Promise<T> {
+  return new Promise<T>((resolve, reject) => {
+    const timer = setTimeout(() => {
+      reject(new Error(`${label} timed out after ${timeoutMs}ms`));
+    }, timeoutMs);
+    promise.then(
+      (value) => {
+        clearTimeout(timer);
+        resolve(value);
+      },
+      (error: unknown) => {
+        clearTimeout(timer);
+        reject(error instanceof Error ? error : new Error(String(error)));
+      },
+    );
+  });
+}
+
 export class BlenderSidecar implements BlenderSidecarLike {
   readonly config: BlenderSidecarConfig;
   private readonly connectFn: (options: McpConnectOptions) => Promise<McpClientLike>;
@@ -225,6 +243,7 @@ export class BlenderSidecar implements BlenderSidecarLike {
 
   private async connect(): Promise<BlenderHealth> {
     this.stateValue = "starting";
+    const deadline = Date.now() + this.config.timeoutMs;
     try {
       const client = await this.connectFn({
         command: this.config.command as string,
@@ -232,8 +251,17 @@ export class BlenderSidecar implements BlenderSidecarLike {
         ...(this.subprocessEnv ? { env: this.subprocessEnv } : {}),
         timeoutMs: this.config.timeoutMs,
       });
+      // DS-3: handshake + tools/list share ONE outer timeoutMs budget.
+      // listTools takes no per-call budget on McpClientLike, so race it
+      // against the remaining budget (reject-only; cancellation is DS-4).
+      const remainingMs = deadline - Date.now();
+      if (remainingMs <= 0) {
+        throw new Error(
+          `Blender sidecar did not complete its MCP handshake within ${this.config.timeoutMs}ms (tools/list budget exhausted)`,
+        );
+      }
       this.client = client;
-      const tools = await client.listTools();
+      const tools = await withTimeout(client.listTools(), remainingMs, "tools/list");
       this.tools = tools.map((t) => t.name);
       this.stateValue = "ready";
       const diagnostics: Diagnostic[] = [...this.config.diagnostics];
@@ -312,9 +340,11 @@ export class BlenderSidecar implements BlenderSidecarLike {
     this.stateValue = this.config.command ? "stopped" : "not_configured";
     if (client) {
       try {
-        await client.close();
+        // Bounded close (DS-2): reuses the sidecar timeout budget.
+        await withTimeout(client.close(), this.config.timeoutMs, "Blender sidecar close");
       } catch {
-        // Peer may already be gone; shutdown stays clean either way.
+        // Peer may already be gone (or wedged past the bound); shutdown
+        // stays clean either way.
       }
     }
   }

@@ -53,7 +53,8 @@ export interface ApprovalGateOptions {
   timeoutMs?: number;
 }
 
-const DEFAULT_TIMEOUT_MS = 30000;
+export const DEFAULT_APPROVAL_TIMEOUT_MS = 30000;
+const DEFAULT_TIMEOUT_MS = DEFAULT_APPROVAL_TIMEOUT_MS;
 
 function denied(mode: ApprovalMode, toolName: string, toolClass: ToolClass, code: string, message: string, hint: string): ApprovalDecision {
   return {
@@ -69,11 +70,29 @@ export class ApprovalGate {
   private modeValue: ApprovalMode;
   private readonly approveCallback: ApprovalCallback | undefined;
   private readonly timeoutMs: number;
+  /** Loud fallback notice when a configured timeoutMs was invalid (DS-7). */
+  readonly timeoutDiagnostic: Diagnostic | null;
+  /** FIFO tail serializing approve_edits prompts: one callback outstanding at a time. */
+  private approvalTail: Promise<void> = Promise.resolve();
 
   constructor(options: ApprovalGateOptions = {}) {
     this.modeValue = options.mode ?? "read_only";
     this.approveCallback = options.approve;
-    this.timeoutMs = options.timeoutMs ?? DEFAULT_TIMEOUT_MS;
+    if (
+      options.timeoutMs !== undefined &&
+      !(Number.isFinite(options.timeoutMs) && options.timeoutMs > 0 && options.timeoutMs <= 2147483647)
+    ) {
+      this.timeoutMs = DEFAULT_TIMEOUT_MS;
+      this.timeoutDiagnostic = {
+        code: "APPROVAL_TIMEOUT_INVALID",
+        severity: "warn",
+        message: `Approval timeoutMs ${String(options.timeoutMs)} is not a valid timeout (expected a positive finite number of milliseconds); falling back to ${DEFAULT_TIMEOUT_MS}ms.`,
+        hint: `Omit timeoutMs for the default ${DEFAULT_TIMEOUT_MS}ms, or pass a positive finite number of milliseconds.`,
+      };
+    } else {
+      this.timeoutMs = options.timeoutMs ?? DEFAULT_TIMEOUT_MS;
+      this.timeoutDiagnostic = null;
+    }
   }
 
   get mode(): ApprovalMode {
@@ -121,7 +140,26 @@ export class ApprovalGate {
       };
     }
 
-    // approve_edits
+    // approve_edits: serialize prompts FIFO so concurrent write calls
+    // never have two approval callbacks outstanding at once.
+    const run = this.approvalTail.then(() =>
+      this.promptDecision(toolName, toolClass, args, summary, mode, unknownNote),
+    );
+    this.approvalTail = run.then(
+      () => undefined,
+      () => undefined,
+    );
+    return run;
+  }
+
+  private async promptDecision(
+    toolName: string,
+    toolClass: ToolClass,
+    args: Record<string, unknown>,
+    summary: string | undefined,
+    mode: ApprovalMode,
+    unknownNote: string,
+  ): Promise<ApprovalDecision> {
     if (!this.approveCallback) {
       return denied(
         mode, toolName, toolClass, "TOOL_APPROVAL_UNAVAILABLE",

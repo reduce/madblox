@@ -68,6 +68,28 @@ function probeDiag(code: string, message: string, hint: string): Diagnostic {
   return { code, severity: "error", message, hint };
 }
 
+export const DEFAULT_SPAWN_CLI_TIMEOUT_MS = 120000;
+export const DEFAULT_OPENAI_TIMEOUT_MS = 60000;
+
+/** DS-7: invalid timeoutMs (<=0/NaN/non-finite) -> default + loud diagnostic. */
+function validatedTimeoutMs(
+  value: number | undefined,
+  fallback: number,
+  label: string,
+): { timeoutMs: number; diagnostic: Diagnostic | null } {
+  if (value === undefined) return { timeoutMs: fallback, diagnostic: null };
+  if (Number.isFinite(value) && value > 0) return { timeoutMs: value, diagnostic: null };
+  return {
+    timeoutMs: fallback,
+    diagnostic: {
+      code: "PROVIDER_TIMEOUT_INVALID",
+      severity: "warn",
+      message: `${label} timeoutMs ${String(value)} is not a valid timeout (expected a positive finite number of milliseconds); falling back to ${fallback}ms.`,
+      hint: `Omit timeoutMs for the default ${fallback}ms, or pass a positive finite number of milliseconds.`,
+    },
+  };
+}
+
 function asRecord(value: unknown): Record<string, unknown> | null {
   return value !== null && typeof value === "object" && !Array.isArray(value)
     ? (value as Record<string, unknown>)
@@ -222,6 +244,8 @@ export interface SpawnCliProviderOptions {
  */
 export class SpawnCliProvider implements AgentProvider {
   readonly id: string;
+  /** Loud fallback notice when a configured timeoutMs was invalid (DS-7). */
+  readonly timeoutDiagnostic: Diagnostic | null;
   private readonly command: string;
   private readonly env: NodeJS.ProcessEnv;
   private readonly runner: CliRunner;
@@ -233,7 +257,9 @@ export class SpawnCliProvider implements AgentProvider {
     this.command = options.command ?? (options.kind === "claude_code" ? "claude" : "codex");
     this.env = { ...(options.env ?? process.env) };
     this.runner = options.runner ?? defaultCliRunner;
-    this.timeoutMs = options.timeoutMs ?? 120000;
+    const validated = validatedTimeoutMs(options.timeoutMs, DEFAULT_SPAWN_CLI_TIMEOUT_MS, "Spawn CLI provider");
+    this.timeoutMs = validated.timeoutMs;
+    this.timeoutDiagnostic = validated.diagnostic;
     this.turnArgs = options.turnArgs ?? (options.kind === "claude_code" ? ["-p"] : ["exec"]);
   }
 
@@ -313,6 +339,8 @@ export function openAiCompatibleFromEnv(env: NodeJS.ProcessEnv = process.env): O
 
 export class OpenAiCompatibleProvider implements AgentProvider {
   readonly id = "openai-compatible";
+  /** Loud fallback notice when a configured timeoutMs was invalid (DS-7). */
+  readonly timeoutDiagnostic: Diagnostic | null;
   private readonly baseUrl: string;
   private readonly apiKey: string | undefined;
   private readonly model: string | undefined;
@@ -324,7 +352,9 @@ export class OpenAiCompatibleProvider implements AgentProvider {
     this.apiKey = options.apiKey;
     this.model = options.model;
     this.fetchImpl = options.fetchImpl ?? ((url, init) => fetch(url, init) as unknown as ReturnType<FetchLike>);
-    this.timeoutMs = options.timeoutMs ?? 60000;
+    const validated = validatedTimeoutMs(options.timeoutMs, DEFAULT_OPENAI_TIMEOUT_MS, "OpenAI-compatible provider");
+    this.timeoutMs = validated.timeoutMs;
+    this.timeoutDiagnostic = validated.diagnostic;
   }
 
   private headers(): Record<string, string> {
