@@ -30,8 +30,12 @@ const NAME_KEYS = ["name", "place_name", "placeName", "game_name", "gameName", "
 function pickString(entry: RecordEntry, keys: readonly string[]): string | null {
   for (const key of keys) {
     const value = entry[key];
-    if (typeof value === "string" && value.length > 0) {
-      return value;
+    if (typeof value === "string") {
+      const trimmed = value.trim();
+      if (trimmed.length > 0) {
+        return trimmed;
+      }
+      continue;
     }
     if (typeof value === "number" && Number.isFinite(value)) {
       return String(value);
@@ -70,37 +74,61 @@ function collectFromValue(value: unknown, out: unknown[]): void {
   }
 }
 
-function collectFromText(text: string, out: unknown[]): void {
+function collectFromText(text: string, out: unknown[], parseErrors: string[]): void {
   const trimmed = text.trim();
   if (!trimmed.startsWith("[") && !trimmed.startsWith("{")) {
     return;
   }
   try {
     collectFromValue(JSON.parse(trimmed) as unknown, out);
-  } catch {
-    // Not JSON text; ignore. The picker simply shows no session for it.
+  } catch (error) {
+    parseErrors.push(error instanceof Error ? error.message : String(error));
   }
 }
 
-/** Normalize a `tools/call` result (or bare payload) into sessions. */
-export function parseStudioList(result: unknown): StudioSession[] {
+export interface ParsedStudioList {
+  sessions: StudioSession[];
+  /** Cause when the whole payload is unreadable; null when clean, genuinely empty, or a partial drop with >=1 session kept (see droppedCount). */
+  parseError: string | null;
+  /** Candidate entries seen before id filtering (shape-drift signal). */
+  candidateCount: number;
+  /** Candidates dropped for lacking a usable id (duplicates of a kept id are not dropped). */
+  droppedCount: number;
+  /** True when the MCP result itself reported an error (`isError: true`). */
+  isError: boolean;
+}
+
+/** Normalize a `tools/call` result (or bare payload) into sessions, preserving any parse/shape cause. */
+export function parseStudioListDetailed(result: unknown): ParsedStudioList {
   const candidates: unknown[] = [];
+  const parseErrors: string[] = [];
+  const texts: string[] = [];
+  let sawContent = false;
   collectFromValue(result, candidates);
 
   const record = asRecord(result);
+  const isError = record !== null && record.isError === true;
   if (record) {
     if (record.structuredContent !== undefined) {
+      sawContent = true;
       collectFromValue(record.structuredContent, candidates);
     }
     const content = record.content;
     if (Array.isArray(content)) {
+      sawContent = true;
       for (const item of content) {
+        if (typeof item === "string") {
+          if (item.trim().length > 0) texts.push(item.trim());
+          collectFromText(item, candidates, parseErrors);
+          continue;
+        }
         const itemRecord = asRecord(item);
         if (!itemRecord) {
           continue;
         }
         if (typeof itemRecord.text === "string") {
-          collectFromText(itemRecord.text, candidates);
+          if (itemRecord.text.trim().length > 0) texts.push(itemRecord.text.trim());
+          collectFromText(itemRecord.text, candidates, parseErrors);
         }
         if (itemRecord.structuredContent !== undefined) {
           collectFromValue(itemRecord.structuredContent, candidates);
@@ -110,13 +138,19 @@ export function parseStudioList(result: unknown): StudioSession[] {
   }
 
   const byId = new Map<string, StudioSession>();
+  let droppedCount = 0;
   for (const candidate of candidates) {
     const entry = asRecord(candidate);
     if (!entry) {
+      droppedCount += 1;
       continue;
     }
     const studioId = pickString(entry, ID_KEYS);
-    if (!studioId || byId.has(studioId)) {
+    if (!studioId) {
+      droppedCount += 1;
+      continue;
+    }
+    if (byId.has(studioId)) {
       continue;
     }
     byId.set(studioId, {
@@ -125,7 +159,50 @@ export function parseStudioList(result: unknown): StudioSession[] {
       raw: entry,
     });
   }
-  return [...byId.values()];
+  const sessions = [...byId.values()];
+  const hasEmptyList = (value: unknown): boolean => {
+    if (Array.isArray(value)) return value.length === 0;
+    const rec = asRecord(value);
+    if (!rec) return false;
+    return ["studios", "sessions", "results", "list", "data"].some(
+      (key) => Array.isArray(rec[key]) && (rec[key] as unknown[]).length === 0,
+    );
+  };
+  const genuineEmpty =
+    !isError &&
+    candidates.length === 0 &&
+    (hasEmptyList(result) ||
+      (record !== null && hasEmptyList(record.structuredContent)) ||
+      texts.some((t) => t === "[]"));
+  let parseError: string | null = null;
+  if (isError) {
+    const detail = texts.length > 0 ? texts.join(" ").slice(0, 300) : "helper reported isError with no readable text";
+    parseError = `Session list request failed (isError): ${detail}`;
+  } else if (parseErrors.length > 0) {
+    parseError = `Session list text was not valid JSON: ${parseErrors[0]}`;
+  } else if (droppedCount > 0 && sessions.length === 0) {
+    // Whole-payload failure: candidates were present but none usable (e.g.
+    // all whitespace-only ids). Not genuine-empty: broker keeps prior registry.
+    parseError =
+      `Session list payload dropped all ${droppedCount} candidate(s) without a usable studio_id ` +
+      `(kept 0 of ${candidates.length} candidate(s); entries had no recognisable studio_id/studioId/id where dropped); ` +
+      `no usable session survives, so this is not a genuinely empty session list and previous sessions were kept.`;
+  } else if (droppedCount > 0) {
+    // Partial drop (TEET-1): >=1 valid session survives. parseError stays null;
+    // droppedCount is surfaced by the broker as a warn diagnostic, refresh succeeds.
+  } else if (candidates.length === 0 && !genuineEmpty) {
+    const detail = texts.length > 0 ? ` (saw text: ${texts.join(" ").slice(0, 200)})` : "";
+    parseError =
+      `Session list payload was unreadable: no session entries could be read` +
+      `${sawContent || texts.length > 0 ? " from the content present" : ""}${detail}; ` +
+      `this is not a genuinely empty session list.`;
+  }
+  return { sessions, parseError, candidateCount: candidates.length, droppedCount, isError };
+}
+
+/** Normalize a `tools/call` result (or bare payload) into sessions. */
+export function parseStudioList(result: unknown): StudioSession[] {
+  return parseStudioListDetailed(result).sessions;
 }
 
 export class SessionRegistry {

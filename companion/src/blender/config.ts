@@ -40,10 +40,28 @@ export interface BlenderSidecarConfig {
   diagnostics: Diagnostic[];
 }
 
-function parseTimeout(raw: string | undefined): number {
-  if (!raw) return 5000;
-  const n = Number(raw);
-  return Number.isFinite(n) && n > 0 ? n : 5000;
+export const DEFAULT_BLENDER_TIMEOUT_MS = 5000;
+
+function parseTimeout(raw: string | undefined): {
+  timeoutMs: number;
+  diagnostic: Diagnostic | null;
+} {
+  if (raw === undefined || raw.trim().length === 0) {
+    return { timeoutMs: DEFAULT_BLENDER_TIMEOUT_MS, diagnostic: null };
+  }
+  const n = Number(raw.trim());
+  if (Number.isFinite(n) && n > 0) {
+    return { timeoutMs: n, diagnostic: null };
+  }
+  return {
+    timeoutMs: DEFAULT_BLENDER_TIMEOUT_MS,
+    diagnostic: {
+      code: "BLENDER_TIMEOUT_INVALID",
+      severity: "warn",
+      message: `${BLENDER_TIMEOUT_MS_ENV} "${raw}" is not a valid timeout (expected a positive number of milliseconds); falling back to ${DEFAULT_BLENDER_TIMEOUT_MS}ms.`,
+      hint: `Unset ${BLENDER_TIMEOUT_MS_ENV} for the default ${DEFAULT_BLENDER_TIMEOUT_MS}ms, or set it to a positive number of milliseconds, then restart/refresh.`,
+    },
+  };
 }
 
 /** Whitespace-split like `MADBLOX_STUDIO_MCP_CMD`; quoted paths unsupported. */
@@ -60,6 +78,8 @@ export function resolveBlenderConfig(
   const version = env[BLENDER_MCP_VERSION_ENV]?.trim() || null;
   const releaseUrl = env[BLENDER_MCP_RELEASE_URL_ENV]?.trim() || null;
   const diagnostics: Diagnostic[] = [];
+  const parsedTimeout = parseTimeout(env[BLENDER_TIMEOUT_MS_ENV]);
+  if (parsedTimeout.diagnostic) diagnostics.push(parsedTimeout.diagnostic);
 
   if (!command) {
     diagnostics.push({
@@ -82,7 +102,7 @@ export function resolveBlenderConfig(
     args,
     version,
     releaseUrl,
-    timeoutMs: parseTimeout(env[BLENDER_TIMEOUT_MS_ENV]),
+    timeoutMs: parsedTimeout.timeoutMs,
     generateTool: env[BLENDER_GENERATE_TOOL_ENV]?.trim() || DEFAULT_BLENDER_GENERATE_TOOL,
     exportTool: env[BLENDER_EXPORT_TOOL_ENV]?.trim() || DEFAULT_BLENDER_EXPORT_TOOL,
     diagnostics,

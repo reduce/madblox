@@ -1,13 +1,13 @@
 {
   "name": "madblox-companion",
-  "version": "0.1.0",
+  "version": "0.1.1",
   "private": true,
   "description": "madblox desktop companion: brokers the official Roblox Studio MCP server (stdio) to loopback HTTP. Chat with user-configured providers, Explorer context, and approval-gated tools/call (issue #3).",
   "main": "dist/src/main.js",
   "scripts": {
     "build": "tsc -p tsconfig.json",
     "typecheck": "tsc --noEmit",
-    "test": "npm run build && node --test dist/test/",
+    "test": "npm run build && node --test --test-timeout=60000 dist/test/*.test.js",
     "start": "npm run build && electron .",
     "start:headless": "npm run build && node dist/src/cli.js"
   },
