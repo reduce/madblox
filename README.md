@@ -11,17 +11,20 @@ This repository is the open-source, original-work core of that idea:
 reusable agent **skills**, the **loops** that sequence them, and small
 **tools** — plus the research that shaped them. A desktop companion app is
 the longer-term direction the research recommends (built on Roblox's
-official Studio MCP server); it does not exist in this repo yet, and
-nothing here should be read as claiming it does.
+official Studio MCP server).
+
+**New here?** Read [`docs/getting-started.md`](docs/getting-started.md) for
+a step-by-step guide from host check to a playtested place.
 
 ## Repository layout
 
 | Path | What it is |
 |---|---|
 | [`skills/`](skills/) | madblox's own agent skills (`madblox-studio-loop`, `madblox-rojo-project`, `madblox-playtest-debug`, `madblox-luau-quality`), indexed in [`skills/README.md`](skills/README.md). |
-| [`loops/`](loops/) | Agent loop definitions that sequence the skills (`dev-loop`, `playtest-fix-loop`, `ci-gate-loop`). Landing in a parallel lane. |
-| [`tools/`](tools/) | Small helper scripts (starting with a project doctor check). Landing in a parallel lane. |
-| `devkit-template/` | Rokit-pinned Rojo/Wally/StyLua project template with no-Studio CI gates. Planned via PR #10; not on `main` until that merges. |
+| [`loops/`](loops/) | Agent loop definitions that sequence the skills (`dev-loop`, `playtest-fix-loop`, `ci-gate-loop`). Specs, not a runner. |
+| [`tools/`](tools/) | Small helper scripts (starting with the `madblox-doctor.sh` host readiness check). |
+| [`devkit-template/`](devkit-template/) | Rokit-pinned Rojo/Wally/StyLua project template with no-Studio CI gates. |
+| [`companion/`](companion/) | Studio MCP broker (loopback HTTP, approval gates, playtest, assets, animation). |
 | [`research/`](research/) | [`ropilot-like-roblox-studio.md`](research/ropilot-like-roblox-studio.md) — the dated, sourced research behind the design (§§4–6 cover the official Studio MCP landscape, architecture options, and the phased plan the skills follow). |
 
 ## Status — honestly
@@ -32,8 +35,10 @@ nothing here should be read as claiming it does.
   documentation and the research; treat the in-Studio steps as documented
   procedure, not as locally demonstrated fact, until a machine with
   Studio runs them end to end.
-- **No companion app, no published place automation.** The skills save
-  places through Studio MCP where asked; they never publish.
+- **Companion broker exists; the Electron window is unverified by eye.**
+  Broker, approval, playtest, asset, and animation logic is tested
+  headlessly against a stub MCP server, but the GUI was not launched in its
+  development environment. No place is ever published automatically.
 - **Licence policy is settled:** everything in this repo is original work
   under MIT. See [`NOTICE.md`](NOTICE.md) for credited inspiration
   (MIT/Apache-2.0 patterns) and the GPL/AGPL/source-available/custom
