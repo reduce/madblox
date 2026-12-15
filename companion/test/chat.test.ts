@@ -214,15 +214,41 @@ test("HTTP tools/call: gated by mode, classified, denials are 403 diagnostics", 
   }
 });
 
-test("provider probes: spawn CLI version probe (node stand-in) and missing binary; openai-compatible via fake fetch", async () => {
-  const ok = new SpawnCliProvider({ kind: "claude_code", command: process.execPath });
-  const probe = await ok.probe();
-  assert.equal(probe.ok, true, probe.message);
-
+test("provider probes (auth-aware, supersedes version-only): missing != present-but-signed-out != ready; openai-compatible via fake fetch", async () => {
+  // Missing binary: install remedy, PROVIDER_NOT_FOUND (unchanged).
   const missing = new SpawnCliProvider({ kind: "codex", command: "/nonexistent/madblox-no-such-cli" });
   const missingProbe = await missing.probe();
   assert.equal(missingProbe.ok, false);
   assert.equal(missingProbe.diagnostic?.code, "PROVIDER_NOT_FOUND");
+  assert.match(missingProbe.diagnostic?.hint ?? "", /install/i);
+
+  // Ready fixture: every probe command succeeds -> probe ok with version.
+  const ready = new SpawnCliProvider({
+    kind: "claude_code",
+    command: "fake-claude",
+    runner: async () => ({ exitCode: 0, stdout: "fake-cli 9.9\n", stderr: "" }),
+  });
+  const readyProbe = await ready.probe();
+  assert.equal(readyProbe.ok, true, readyProbe.message);
+  assert.match(readyProbe.version ?? "", /9\.9/);
+
+  // Present-but-signed-out fixture (AUTH-AWARE, approvals OPEN-2(b)):
+  // --version exits 0, but the auth/turn leg fails signed-out. Probe must
+  // NOT report ready-for-turns on --version alone, must NOT code this
+  // PROVIDER_NOT_FOUND / install, and must name sign-in as the remedy.
+  // This supersedes the former version-only expectation at this site.
+  const signedOut = new SpawnCliProvider({
+    kind: "claude_code",
+    command: "fake-claude",
+    runner: async (_command, args) => args.includes("--version")
+      ? { exitCode: 0, stdout: "fake-cli 9.9\n", stderr: "" }
+      : { exitCode: 1, stdout: "", stderr: "Not logged in. 401: run `login` first (sign in to continue)" },
+  });
+  const signedOutProbe = await signedOut.probe();
+  assert.equal(signedOutProbe.ok, false, "signed-out CLI must not probe ready-for-turns");
+  assert.notEqual(signedOutProbe.diagnostic?.code, "PROVIDER_NOT_FOUND", "signed-out is distinct from missing");
+  const signedOutText = `${signedOutProbe.message} ${signedOutProbe.diagnostic?.message ?? ""} ${signedOutProbe.diagnostic?.hint ?? ""}`;
+  assert.match(signedOutText, /sign in|logged in|login/i, `signed-out probe must name sign-in remedy: ${signedOutText}`);
 
   const seenAuth: Array<string | undefined> = [];
   const fakeFetch: FetchLike = async (_url, init) => {

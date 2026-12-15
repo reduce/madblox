@@ -95,5 +95,11 @@ jobs:
       - name: Install companion dependencies
         run: npm ci
 
+      # DS-2: the GUI harness needs a display; provision Xvfb so the
+      # Electron legs run under a virtual display in CI (unverified until
+      # a real PR run shows them passing).
+      - name: Install xvfb (GUI harness display)
+        run: sudo apt-get update && sudo apt-get install -y xvfb
+
       - name: Test companion
-        run: npm test
+        run: xvfb-run -a npm test

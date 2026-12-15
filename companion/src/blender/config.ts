@@ -41,6 +41,7 @@ export interface BlenderSidecarConfig {
 }
 
 export const DEFAULT_BLENDER_TIMEOUT_MS = 5000;
+export const MAX_BLENDER_TIMEOUT_MS = 2147483647;
 
 function parseTimeout(raw: string | undefined): {
   timeoutMs: number;
@@ -50,7 +51,7 @@ function parseTimeout(raw: string | undefined): {
     return { timeoutMs: DEFAULT_BLENDER_TIMEOUT_MS, diagnostic: null };
   }
   const n = Number(raw.trim());
-  if (Number.isFinite(n) && n > 0) {
+  if (Number.isInteger(n) && Number.isFinite(n) && n > 0 && !(n > MAX_BLENDER_TIMEOUT_MS)) {
     return { timeoutMs: n, diagnostic: null };
   }
   return {
@@ -58,8 +59,8 @@ function parseTimeout(raw: string | undefined): {
     diagnostic: {
       code: "BLENDER_TIMEOUT_INVALID",
       severity: "warn",
-      message: `${BLENDER_TIMEOUT_MS_ENV} "${raw}" is not a valid timeout (expected a positive number of milliseconds); falling back to ${DEFAULT_BLENDER_TIMEOUT_MS}ms.`,
-      hint: `Unset ${BLENDER_TIMEOUT_MS_ENV} for the default ${DEFAULT_BLENDER_TIMEOUT_MS}ms, or set it to a positive number of milliseconds, then restart/refresh.`,
+      message: `${BLENDER_TIMEOUT_MS_ENV} "${raw}" is not a valid timeout (expected a positive finite number of milliseconds up to ${MAX_BLENDER_TIMEOUT_MS}); falling back to ${DEFAULT_BLENDER_TIMEOUT_MS}ms.`,
+      hint: `Unset ${BLENDER_TIMEOUT_MS_ENV} for the default ${DEFAULT_BLENDER_TIMEOUT_MS}ms, or set it to a positive number of milliseconds at most ${MAX_BLENDER_TIMEOUT_MS}, then restart/refresh.`,
     },
   };
 }

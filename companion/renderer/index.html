@@ -42,17 +42,18 @@
         <h2 id="explorer-heading">Explorer</h2>
         <div class="row">
           <button id="explorer-refresh" type="button">Load Explorer tree</button>
-          <span id="explorer-status" class="selection-status">Click a node to attach it to the next prompt as context.</span>
+          <span id="explorer-status" class="selection-status">No Explorer tree loaded yet — click Load Explorer tree.</span>
         </div>
-        <ul id="explorer-tree" class="explorer-tree"></ul>
+        <ul id="explorer-tree" class="explorer-tree"><li>No Explorer tree loaded yet — click Load Explorer tree.</li></ul>
         <p id="attached-selection" class="selection-status"></p>
       </section>
 
       <section aria-labelledby="chat-heading">
         <h2 id="chat-heading">Chat</h2>
+        <p id="provider-label" class="selection-status">Current agent: unknown (refreshing…)</p>
         <label for="approval-mode">Approval mode</label>
         <div class="row">
-          <select id="approval-mode">
+          <select id="approval-mode" disabled>
             <option value="read_only">Read-only (writes denied)</option>
             <option value="approve_edits">Approve edits (prompt per write)</option>
             <option value="full_auto">Full-auto (apply without prompting)</option>
@@ -72,7 +73,7 @@
           <button id="chat-send" type="button">Send</button>
           <span id="chat-status" class="selection-status"></span>
         </div>
-        <div id="chat-log" class="chat-log" aria-live="polite"></div>
+        <div id="chat-log" class="chat-log" aria-live="polite"><p class="chat-empty">No chat turns yet.</p></div>
       </section>
 
       <section aria-labelledby="tools-heading">
