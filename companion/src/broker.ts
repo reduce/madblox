@@ -75,8 +75,19 @@ export function parseBrokerTimeoutMs(raw: string | undefined): {
   if (raw === undefined || raw.trim().length === 0) {
     return { timeoutMs: undefined, diagnostic: null };
   }
-  const value = Number(raw.trim());
-  if (Number.isFinite(value) && value > 0 && value <= MAX_TIMEOUT_MS) {
+  if (!/^\d+$/.test(raw)) {
+    return {
+      timeoutMs: undefined,
+      diagnostic: {
+        code: "BROKER_TIMEOUT_INVALID",
+        severity: "warn",
+        message: `${BROKER_TIMEOUT_ENV} "${raw}" is not a valid timeout (expected a positive finite integer number of milliseconds up to ${MAX_TIMEOUT_MS}); falling back to ${DEFAULT_TIMEOUT_MS}ms.`,
+        hint: `Unset ${BROKER_TIMEOUT_ENV} for the default ${DEFAULT_TIMEOUT_MS}ms, or set it to a positive integer number of milliseconds at most ${MAX_TIMEOUT_MS} (for example 15000 for a slow helper), then restart/refresh.`,
+      },
+    };
+  }
+  const value = Number(raw);
+  if (Number.isInteger(value) && value > 0 && value > MAX_TIMEOUT_MS ? false : Number.isInteger(value) && value > 0) {
     return { timeoutMs: value, diagnostic: null };
   }
   return {
@@ -232,7 +243,7 @@ export class StudioMcpBroker {
     const requested = options.requestTimeoutMs;
     if (
       requested !== undefined &&
-      (!Number.isFinite(requested) || requested <= 0 || requested > MAX_TIMEOUT_MS)
+      (!Number.isInteger(requested) || !Number.isFinite(requested) || requested > MAX_TIMEOUT_MS || !(requested > 0))
     ) {
       this.timeoutMs = DEFAULT_TIMEOUT_MS;
       this.timeoutDiagnostic = {

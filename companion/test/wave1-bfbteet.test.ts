@@ -523,7 +523,8 @@ test("BF F6: unread GET body does not poison keep-alive reuse", async () => {
 
 test("BF F7: broker ctor timeout validation is loud for every invalid value", async () => {
   const fails: string[] = [];
-  const invalid: number[] = [0, -1, Number.NaN, Number.POSITIVE_INFINITY, 2147483648];
+  // REVISED per BF-BTEET review (F-14 integer rule, SUPERSEDED): 0.5 moved valid->invalid.
+  const invalid: number[] = [0, -1, Number.NaN, Number.POSITIVE_INFINITY, 2147483648, 0.5];
   for (const v of invalid) {
     const b = new StudioMcpBroker({ command: process.execPath, args: [STUB_JS], requestTimeoutMs: v, env: { PATH: process.env.PATH ?? "" } });
     const diag: any = b.timeoutDiagnostic;
@@ -532,7 +533,7 @@ test("BF F7: broker ctor timeout validation is loud for every invalid value", as
     check(fails, diag !== null && diag.message.includes(String(v)) && diag.message.includes("5000"), "F7 v=" + String(v) + " diagnostic does not name value+fallback: " + (diag ? diag.message : ""));
     check(fails, b.diagnostics().some((d: any) => d.code === "BROKER_TIMEOUT_INVALID"), "F7 v=" + String(v) + " diagnostic missing from diagnostics()");
   }
-  const valid: number[] = [1, 0.5, 5000, 2147483647];
+  const valid: number[] = [1, 5000, 2147483647];
   for (const v of valid) {
     const b = new StudioMcpBroker({ command: process.execPath, args: [STUB_JS], requestTimeoutMs: v, env: { PATH: process.env.PATH ?? "" } });
     check(fails, b.timeoutDiagnostic === null, "F7 valid v=" + String(v) + " wrongly diagnosed");

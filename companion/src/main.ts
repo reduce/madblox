@@ -7,9 +7,9 @@ import { BlenderSidecar } from "./blender/sidecar";
 import { StudioOpenCloudTransport } from "./assets/openCloud";
 import { AnimationJobService } from "./animation/job";
 import type { Diagnostic } from "./diagnostics";
-import { ApprovalGate, parseApprovalMode, type ApprovalCallback, type ApprovalRequest } from "./approvals";
-import { runChatTurn } from "./chatTurn";
-import { providerFromEnv, providerNotConfiguredDiagnostic } from "./providers";
+import { ApprovalGate, parseApprovalModeDetailed, type ApprovalCallback, type ApprovalRequest } from "./approvals";
+import { runChatTurn, toolResultErrorText } from "./chatTurn";
+import { providerFromEnv, providerLabelFor, providerNotConfiguredDiagnostic, type ProviderProbe } from "./providers";
 
 /**
  * Electron main process (the only GUI-coupled module; all broker logic
@@ -79,6 +79,10 @@ let httpHandle: BrokerHttpHandle | null = null;
 let extraDiagnostics: Diagnostic[] = [];
 let mainWindow: BrowserWindow | null = null;
 let gate: ApprovalGate | null = null;
+let lastAnsweringProviderId: string | null = null;
+let chatSendInFlightMain = false;
+const refreshSnapshotHolder: { promise: unknown } = { promise: null };
+const explorerTreeHolder: { promise: unknown } = { promise: null };
 const pendingApprovals = new Map<string, PendingApproval>();
 let approvalSeq = 0;
 interface PendingApproval {
@@ -86,34 +90,47 @@ interface PendingApproval {
   request: ApprovalRequest;
   resolve: (allowed: boolean) => void;
   timer?: NodeJS.Timeout;
+  enqueuedAt: number;
 }
 let activeApproval: PendingApproval | null = null;
 const approvalQueue: PendingApproval[] = [];
 
 function pumpApprovals(): void {
-  if (activeApproval || approvalQueue.length === 0 || !mainWindow) return;
-  const pending = approvalQueue.shift() as PendingApproval;
-  activeApproval = pending;
-  pendingApprovals.set(pending.id, pending);
-  mainWindow.webContents.send("chat:approval-request", {
-    id: pending.id,
-    toolName: pending.request.toolName,
-    toolClass: pending.request.toolClass,
-    summary: pending.request.summary ?? "",
-    timeoutMs: pending.request.timeoutMs,
-  });
-  pending.timer = setTimeout(function () {
-    expireApproval(pending.id);
-  }, pending.request.timeoutMs + 1000);
+  // DS-4: deadline measured from ENQUEUE (enqueuedAt), including the
+  // intentional +1000ms grace after the gate deadline. A prompt that
+  // expires while queued is never shown as decidable: it resolves denied
+  // and the renderer expiry signal fires (ES-4 path).
+  while (!activeApproval && approvalQueue.length > 0 && mainWindow) {
+    const pending = approvalQueue.shift() as PendingApproval;
+    const budgetMs = pending.request.timeoutMs + 1000;
+    const remainingMs = budgetMs - (Date.now() - pending.enqueuedAt);
+    if (remainingMs <= 0) {
+      mainWindow.webContents.send("chat:approval-expired", { id: pending.id, code: "TOOL_APPROVAL_TIMEOUT" });
+      pending.resolve(false);
+      continue;
+    }
+    activeApproval = pending;
+    pendingApprovals.set(pending.id, pending);
+    mainWindow.webContents.send("chat:approval-request", {
+      id: pending.id,
+      toolName: pending.request.toolName,
+      toolClass: pending.request.toolClass,
+      summary: pending.request.summary ?? "",
+      timeoutMs: Math.max(0, remainingMs - 1000),
+      generation: pending.request.generation ?? null,
+    });
+    pending.timer = setTimeout(function () {
+      expireApproval(pending.id);
+    }, remainingMs);
+  }
 }
 
-function expireApproval(id: string): void {
-  if (!activeApproval || activeApproval.id !== id) return;
-  const pending = activeApproval;
-  activeApproval = null;
-  pendingApprovals.delete(id);
-  pending.resolve(false);
-  pumpApprovals();
+function expireApproval(id: string): void { if (!activeApproval || activeApproval.id !== id) return; const pending = activeApproval; activeApproval = null; pendingApprovals.delete(id); mainWindow?.webContents.send("chat:approval-expired", { id: pending.id, code: "TOOL_APPROVAL_TIMEOUT" }); pending.resolve(false); pumpApprovals(); }
+
+function drainApprovals(code: string): void {
+  if (activeApproval) { const pending = activeApproval; clearTimeout(pending.timer); pendingApprovals.delete(pending.id); mainWindow?.webContents.send("chat:approval-expired", { id: pending.id, code }); pending.resolve(false); activeApproval = null; }
+  while (approvalQueue.length > 0) { const pending = approvalQueue.shift() as PendingApproval; clearTimeout(pending.timer); pendingApprovals.delete(pending.id); mainWindow?.webContents.send("chat:approval-expired", { id: pending.id, code }); pending.resolve(false); }
+  pendingApprovals.clear();
 }
 
 const requestApprovalFromRenderer: ApprovalCallback = (request) =>
@@ -123,7 +140,7 @@ const requestApprovalFromRenderer: ApprovalCallback = (request) =>
       return;
     }
     const id = String(++approvalSeq);
-    approvalQueue.push({ id, request, resolve });
+    approvalQueue.push({ id, request, resolve, enqueuedAt: Date.now() });
     pumpApprovals();
   });
 
@@ -131,27 +148,52 @@ function withExtra(diagnostics: Diagnostic[]): Diagnostic[] {
   return [...diagnostics, ...extraDiagnostics];
 }
 
-async function refreshSnapshot(): Promise<Record<string, unknown>> {
+function providerConfigDiagnostics(provider: unknown): Diagnostic[] {
+  if (!provider) return [];
+  if (typeof provider !== "object") return [];
+  const rec = provider as { [key: string]: unknown };
+  const out: Diagnostic[] = [];
+  if (Array.isArray(rec.configDiagnostics)) out.push(...(rec.configDiagnostics as Diagnostic[]));
+  if (rec.timeoutDiagnostic) out.push(rec.timeoutDiagnostic as Diagnostic);
+  return out;
+}
+
+async function refreshSnapshot() {
   const active = broker as StudioMcpBroker;
   let tools: unknown = [];
   let toolsError: string | null = null;
   try {
-    // DS-3: sessions + tools under one outer deadline in the broker.
     const refreshed = await active.refreshAll();
     tools = refreshed.tools;
   } catch (error) {
-    // Diagnostics (in the snapshot) carry the actionable reason; the
-    // registry keeps whatever sessions the first leg managed to load.
     toolsError = error instanceof Error ? error.message : String(error);
   }
+  const currentProvider = providerFromEnv();
+  let providerProbe: ProviderProbe | null = null;
+  if (currentProvider) {
+    try {
+      providerProbe = await currentProvider.probe();
+    } catch (error) {
+      const detail = error instanceof Error ? error.message : String(error);
+      providerProbe = { ok: false, message: detail, diagnostic: { code: "PROVIDER_PROBE_FAILED", severity: "error", message: `Provider probe failed: ${detail}`, hint: "Check the provider env config and endpoint/CLI, then refresh again." } };
+    }
+  }
+  if (currentProvider && providerProbe?.ok) lastAnsweringProviderId = currentProvider.id;
+  const labelProviderId = lastAnsweringProviderId ?? currentProvider?.id ?? null;
+  const providerDiags: Diagnostic[] = [...providerConfigDiagnostics(currentProvider)];
+  if (providerProbe?.diagnostic) providerDiags.push(providerProbe.diagnostic);
   return {
     state: active.state,
     helperPath: active.helperPath(),
     port: httpHandle?.port ?? null,
-    diagnostics: withExtra(active.diagnostics()),
+    diagnostics: withExtra([...active.diagnostics(), ...providerDiags]),
     sessions: active.registry.list(),
     selectedStudioId: active.registry.selectedId(),
     approvalMode: gate?.mode ?? null,
+    providerId: currentProvider?.id ?? null,
+    providerLabel: labelProviderId ? providerLabelFor(labelProviderId) : "No chat provider configured",
+    providerProbeOk: providerProbe ? providerProbe.ok : null,
+    providerProbe,
     tools,
     toolsError,
   };
@@ -217,14 +259,26 @@ function registerIpc(): void {
       diagnostics: withExtra(active.diagnostics()),
     };
   });
-  ipcMain.handle("broker:refresh", () => refreshSnapshot());
+  ipcMain.handle("broker:refresh", () => {
+    if (refreshSnapshotHolder.promise) return refreshSnapshotHolder.promise;
+    const pending = refreshSnapshot();
+    refreshSnapshotHolder.promise = pending;
+    const clearPending = (): void => { if (refreshSnapshotHolder.promise === pending) refreshSnapshotHolder.promise = null; };
+    pending.then(clearPending, clearPending);
+    return pending;
+  });
   ipcMain.handle("chat:set-mode", (_event, modeRaw: unknown) => {
-    const mode = parseApprovalMode(
-      typeof modeRaw === "string" ? modeRaw : undefined,
-      gate?.mode ?? "read_only",
-    );
-    gate?.setMode(mode);
-    return { ok: true, approvalMode: gate?.mode ?? null };
+    if (!gate) {
+      const diagnostic: Diagnostic = { code: "APPROVAL_MODE_UNAVAILABLE", severity: "error", message: "Approval mode change refused: no approval gate is available, so the mode was not changed.", hint: "Restart the companion broker, then refresh before changing approval mode." };
+      return { ok: false, approvalMode: null, code: diagnostic.code, diagnostic, diagnostics: [diagnostic] };
+    }
+    const parsed = parseApprovalModeDetailed(modeRaw, gate.mode);
+    if (parsed.diagnostic) {
+      return { ok: false, approvalMode: gate.mode, code: parsed.diagnostic.code, diagnostic: parsed.diagnostic, diagnostics: [parsed.diagnostic] };
+    }
+    gate.setMode(parsed.mode);
+    if (parsed.mode === "read_only") drainApprovals("TOOL_WRITE_DENIED_READ_ONLY");
+    return { ok: true, approvalMode: gate.mode };
   });
   ipcMain.handle("chat:approval-decision", (_event, id: unknown, allowed: unknown) => {
     const pending = typeof id === "string" ? pendingApprovals.get(id) : undefined;
@@ -237,6 +291,16 @@ function registerIpc(): void {
       };
       return { ok: false, code: diagnostic.code, diagnostic, diagnostics: [diagnostic] };
     }
+    if (Date.now() > pending.enqueuedAt + pending.request.timeoutMs) {
+      activeApproval = null;
+      pendingApprovals.delete(pending.id);
+      clearTimeout(pending.timer);
+      mainWindow?.webContents.send("chat:approval-expired", { id: pending.id, code: "TOOL_APPROVAL_TIMEOUT" });
+      pending.resolve(false);
+      pumpApprovals();
+      const diagnostic: Diagnostic = { code: "TOOL_APPROVAL_TIMEOUT", severity: "error", message: `Approval decision refused (TOOL_APPROVAL_TIMEOUT): the gate deadline passed before this decision arrived in the grace window, so the gate outcome is denied and nothing was applied; the click was not accepted as approval.`, hint: "Re-propose the tool call for a fresh prompt and decide it before the deadline." };
+      return { ok: false, code: diagnostic.code, diagnostic, diagnostics: [diagnostic] };
+    }
     activeApproval = null;
     pendingApprovals.delete(pending.id);
     clearTimeout(pending.timer);
@@ -244,11 +308,15 @@ function registerIpc(): void {
     pumpApprovals();
     return { ok: true, applied: true };
   });
-  ipcMain.handle("explorer:tree", async () => {
+  async function handleExplorerTree() {
     const active = broker as StudioMcpBroker;
     const studioId = active.registry.selectedId();
     try {
       const tree = await active.callTool("search_game_tree", studioId ? { studio_id: studioId } : {});
+      const treeError = toolResultErrorText(tree);
+      if (treeError !== null) {
+        return { tree: null, diagnostics: withExtra([...active.diagnostics(), { code: "EXPLORER_TREE_FAILED", severity: "error" as const, message: `Could not load the Explorer tree: ${treeError}`, hint: "Open a place in Studio, enable it as an MCP server, pick its session above, then refresh the tree." }]) };
+      }
       return { tree, diagnostics: withExtra(active.diagnostics()) };
     } catch (error) {
       const detail = error instanceof Error ? error.message : String(error);
@@ -265,8 +333,16 @@ function registerIpc(): void {
         ]),
       };
     }
+  }
+  ipcMain.handle("explorer:tree", () => {
+    if (explorerTreeHolder.promise) return explorerTreeHolder.promise;
+    const pending = handleExplorerTree();
+    explorerTreeHolder.promise = pending;
+    const clearPending = (): void => { if (explorerTreeHolder.promise === pending) explorerTreeHolder.promise = null; };
+    pending.then(clearPending, clearPending);
+    return pending;
   });
-  ipcMain.handle("chat:send", async (_event, payload: unknown) => {
+  async function handleChatSend(payload: unknown) {
     const active = broker as StudioMcpBroker;
     const rec = payload !== null && typeof payload === "object" ? (payload as { [key: string]: unknown }) : {};
     const prompt = typeof rec.prompt === "string" ? rec.prompt : "";
@@ -309,15 +385,24 @@ function registerIpc(): void {
       };
     }
     const studioId = active.registry.selectedId();
-    return runChatTurn({
+    const turnResult = await runChatTurn({
       prompt,
       selection,
       provider,
       gate,
-      executor: (name, args) => active.callTool(name, args),
+      executor: (name, args) => active.callTool(name, studioId ? { ...args, studio_id: studioId } : args),
       availableTools,
       ...(studioId ? { studioId } : {}),
     });
+    if (turnResult.providerAnswered) lastAnsweringProviderId = provider.id;
+    return { ...turnResult, providerId: provider.id };
+  }
+  ipcMain.handle("chat:send", async (_event, payload: unknown) => {
+    if (chatSendInFlightMain) {
+      return { providerText: "", steps: [], diagnostics: [{ code: "CHAT_TURN_IN_PROGRESS", severity: "error" as const, message: "Chat send already in progress; concurrent send refused (exactly one send executes at the main-process IPC boundary).", hint: "Wait for the in-flight turn to finish, then send again." }] };
+    }
+    chatSendInFlightMain = true;
+    try { return await handleChatSend(payload); } finally { chatSendInFlightMain = false; }
   });
 }
 
@@ -376,8 +461,10 @@ async function startBrokerStack(): Promise<void> {
   await broker.start();
   const activeBroker = broker;
   try {
+    const parsedMode = parseApprovalModeDetailed(process.env.MADBLOX_APPROVAL_MODE);
+    if (parsedMode.diagnostic) extraDiagnostics = [...extraDiagnostics, parsedMode.diagnostic];
     gate = new ApprovalGate({
-      mode: parseApprovalMode(process.env.MADBLOX_APPROVAL_MODE),
+      mode: parsedMode.mode,
       approve: requestApprovalFromRenderer,
     });
     // Animation service (#25): built here from the SAME Blender sidecar

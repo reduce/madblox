@@ -6,6 +6,8 @@ import {
 } from "../mcpClient";
 import {
   BLENDER_MCP_CMD_ENV,
+  DEFAULT_BLENDER_TIMEOUT_MS,
+  MAX_BLENDER_TIMEOUT_MS,
   resolveBlenderConfig,
   type BlenderSidecarConfig,
 } from "./config";
@@ -196,7 +198,24 @@ export class BlenderSidecar implements BlenderSidecarLike {
   private readonly subprocessEnv: NodeJS.ProcessEnv | undefined;
 
   constructor(deps: BlenderSidecarDeps = {}) {
-    this.config = deps.config ?? resolveBlenderConfig(deps.env ?? process.env);
+    const rawConfig = deps.config ?? resolveBlenderConfig(deps.env ?? process.env);
+    if (Number.isInteger(rawConfig.timeoutMs) && Number.isFinite(rawConfig.timeoutMs) && rawConfig.timeoutMs > 0 && !(rawConfig.timeoutMs > MAX_BLENDER_TIMEOUT_MS)) {
+      this.config = rawConfig;
+    } else {
+      this.config = {
+        ...rawConfig,
+        timeoutMs: DEFAULT_BLENDER_TIMEOUT_MS,
+        diagnostics: [
+          ...rawConfig.diagnostics,
+          {
+            code: "BLENDER_TIMEOUT_INVALID",
+            severity: "warn",
+            message: `Blender timeoutMs ${String(rawConfig.timeoutMs)} is not a valid timeout (expected a positive finite number of milliseconds up to ${MAX_BLENDER_TIMEOUT_MS}); falling back to ${DEFAULT_BLENDER_TIMEOUT_MS}ms.`,
+            hint: `Omit timeoutMs for the default ${DEFAULT_BLENDER_TIMEOUT_MS}ms, or pass a positive finite number of milliseconds at most ${MAX_BLENDER_TIMEOUT_MS}.`,
+          },
+        ],
+      };
+    }
     this.subprocessEnv = deps.env;
     this.connectFn =
       deps.connect ?? ((options) => SdkMcpClient.connect(options));
@@ -308,14 +327,49 @@ export class BlenderSidecar implements BlenderSidecarLike {
     return this.client;
   }
 
+  private blenderTimeoutError(label: string, totalMs: number): Error & { code: string } {
+    const error = new Error(
+      `BLENDER_SIDECAR_TIMEOUT: Blender ${label} timed out after ${totalMs}ms (one outer deadline from operation start; inner budget exhausted).`,
+    ) as Error & { code: string };
+    error.code = "BLENDER_SIDECAR_TIMEOUT";
+    return error;
+  }
+
+  // DS-3: ONE outer deadline per generate/export operation, measured from
+  // entry (including requireClient/health). The inner SDK timeout receives
+  // only the remaining budget; expiry surfaces as a coded timeout.
+  private async timedCallTool(
+    label: string,
+    tool: string,
+    args: Record<string, unknown>,
+  ): Promise<unknown> {
+    const totalMs = this.config.timeoutMs;
+    const deadline = Date.now() + totalMs;
+    try {
+      const client = await this.requireClient();
+      const remainingMs = deadline - Date.now();
+      if (remainingMs <= 0) throw this.blenderTimeoutError(label, totalMs);
+      return await withTimeout(
+        client.callTool(tool, args, { timeoutMs: remainingMs }),
+        remainingMs,
+        `Blender ${label}`,
+      );
+    } catch (error) {
+      const coded = (error as { code?: unknown } | null)?.code;
+      if (typeof coded === "string" && coded.length > 0) throw error;
+      const message = error instanceof Error ? error.message : String(error);
+      if (/timed out/i.test(message)) throw this.blenderTimeoutError(label, totalMs);
+      throw error;
+    }
+  }
+
   async generate(spec: BlenderGenerateSpec): Promise<BlenderGenerateResult> {
-    const client = await this.requireClient();
     const args: Record<string, unknown> = { prompt: spec.prompt };
     if (spec.name) args.name = spec.name;
     if (spec.format) args.format = spec.format;
     const { prompt: _p, name: _n, format: _f, ...rest } = spec;
     Object.assign(args, rest);
-    const raw = await client.callTool(this.config.generateTool, args);
+    const raw = await this.timedCallTool("generate", this.config.generateTool, args);
     return { ...parseBlenderFileResult(raw), raw };
   }
 
@@ -323,8 +377,7 @@ export class BlenderSidecar implements BlenderSidecarLike {
     filePath: string,
     format: "glb" | "fbx",
   ): Promise<BlenderExportResult> {
-    const client = await this.requireClient();
-    const raw = await client.callTool(this.config.exportTool, {
+    const raw = await this.timedCallTool("export", this.config.exportTool, {
       filePath,
       file_path: filePath,
       format,

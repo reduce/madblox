@@ -20,7 +20,7 @@ export interface McpToolInfo {
 
 export interface McpClientLike {
   listTools(): Promise<McpToolInfo[]>;
-  callTool(name: string, args: Record<string, unknown>): Promise<unknown>;
+  callTool(name: string, args: Record<string, unknown>, options?: { timeoutMs?: number }): Promise<unknown>;
   close(): Promise<void>;
   /** Bounded tail of the server's stderr, for diagnostics. */
   stderrTail(): string;
@@ -122,7 +122,7 @@ export class SdkMcpClient implements McpClientLike {
 
   static async connect(options: McpConnectOptions): Promise<SdkMcpClient> {
     const timeoutMs =
-      Number.isFinite(options.timeoutMs) && options.timeoutMs > 0 && options.timeoutMs <= 2147483647
+      Number.isInteger(options.timeoutMs) && Number.isFinite(options.timeoutMs) && options.timeoutMs > 0 && !(options.timeoutMs > 2147483647)
         ? options.timeoutMs
         : 5000;
     const instance = new SdkMcpClient(
@@ -200,14 +200,18 @@ export class SdkMcpClient implements McpClientLike {
     }
   }
 
-  async callTool(name: string, args: Record<string, unknown>): Promise<unknown> {
+  async callTool(name: string, args: Record<string, unknown>, options?: { timeoutMs?: number }): Promise<unknown> {
     // F2: clear sticky transport error at operation start.
     this.transportErrorText = null;
+    const timeoutMs =
+      options?.timeoutMs !== undefined && Number.isInteger(options.timeoutMs) && Number.isFinite(options.timeoutMs) && options.timeoutMs > 0 && !(options.timeoutMs > 2147483647)
+        ? options.timeoutMs
+        : this.requestTimeoutMs;
     try {
       const result = await this.client.callTool(
         { name, arguments: args },
         undefined,
-        { timeout: this.requestTimeoutMs },
+        { timeout: timeoutMs },
       );
       return result as unknown;
     } catch (error) {

@@ -373,7 +373,7 @@ export async function startBrokerHttpServer(
   const requestedPort = options.port ?? 0;
   const bodyTimeoutDiagnostic: Diagnostic | null =
     options.bodyTimeoutMs !== undefined &&
-    !(Number.isFinite(options.bodyTimeoutMs) && options.bodyTimeoutMs > 0 && options.bodyTimeoutMs <= MAX_TIMEOUT_MS)
+    !(Number.isInteger(options.bodyTimeoutMs) && Number.isFinite(options.bodyTimeoutMs) && options.bodyTimeoutMs > 0 && !(options.bodyTimeoutMs > MAX_TIMEOUT_MS))
       ? {
           code: "BODY_TIMEOUT_INVALID",
           severity: "warn",
@@ -383,9 +383,10 @@ export async function startBrokerHttpServer(
       : null;
   const bodyTimeoutMs =
     options.bodyTimeoutMs !== undefined &&
+    Number.isInteger(options.bodyTimeoutMs) &&
     Number.isFinite(options.bodyTimeoutMs) &&
     options.bodyTimeoutMs > 0 &&
-    options.bodyTimeoutMs <= MAX_TIMEOUT_MS
+    !(options.bodyTimeoutMs > MAX_TIMEOUT_MS)
       ? options.bodyTimeoutMs
       : DEFAULT_BODY_TIMEOUT_MS;
   const gate =

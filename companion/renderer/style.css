@@ -118,9 +118,14 @@ textarea {
 }
 
 .chat-log {
+  border: 1px solid #888;
+  min-height: 48px;
+  padding: 8px;
   margin-top: 12px;
   font-size: 13px;
 }
+.chat-empty { opacity: 0.75; margin: 0; }
+.approval-prompt.approval-expired { opacity: 0.65; }
 
 .chat-step {
   border-top: 1px solid #888;

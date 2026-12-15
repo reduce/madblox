@@ -24,4 +24,5 @@ contextBridge.exposeInMainWorld("madbloxBroker", {
     ipcRenderer.on("chat:approval-request", listener as never);
     return () => ipcRenderer.removeListener("chat:approval-request", listener as never);
   },
+  onApprovalExpired: (callback: (payload: unknown) => void) => { const listener = (_event: unknown, payload: unknown) => callback(payload); ipcRenderer.on("chat:approval-expired", listener as never); return () => ipcRenderer.removeListener("chat:approval-expired", listener as never); },
 });
