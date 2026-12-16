@@ -2,7 +2,7 @@ import type { ApprovalGate } from "../approvals";
 import { runChatTurn, type ChatTurnResult, type ToolExecutor } from "../chatTurn";
 import type { Diagnostic } from "../diagnostics";
 import type { AgentProvider } from "../providers";
-import { evidenceToContextText, type PlaytestController, type PlaytestEvidence, type PlaytestSession } from "./session";
+import { evidenceToContextText, frozenEvidenceClone, type PlaytestCaptureResult, type PlaytestController, type PlaytestEvidence, type PlaytestSession } from "./session";
 
 /**
  * Bounded playtest → capture → evaluate → fix → re-run loop
@@ -60,16 +60,23 @@ const CONSOLE_ERROR_PATTERN = /(\[error\]|\berror\b|exception|traceback)/i;
  * balance value, a state string) should inject `evaluate`.
  */
 export function evaluateEvidenceHeuristic(evidence: PlaytestEvidence): EvidenceEvaluation {
-  const errorLines = evidence.consoleLines.filter((l) => CONSOLE_ERROR_PATTERN.test(l));
-  if (evidence.consoleLines.length === 0) {
+  if (evidence.consoleOk === false) {
+    return { pass: false, actual: "console evidence missing for this capture; console read failed or was gate-denied, so there is no console evidence to evaluate" };
+  }
+  const meaningful = evidence.consoleLines.filter((l) => l.trim().length > 0);
+  if (meaningful.length === 0) {
     return { pass: false, actual: "no console lines captured to evaluate" };
   }
+  if (evidence.screenshotOk === false) {
+    return { pass: false, actual: "screenshot evidence missing or malformed; console alone cannot pass" };
+  }
+  const errorLines = meaningful.filter((l) => CONSOLE_ERROR_PATTERN.test(l));
   if (errorLines.length > 0) {
     return { pass: false, actual: `console error lines: ${errorLines.join(" | ")}` };
   }
   return {
     pass: true,
-    actual: `console clean across ${evidence.consoleLines.length} line(s); screenshot ${evidence.captureId} captured`,
+    actual: `console clean across ${meaningful.length} line(s); screenshot ${evidence.captureId} captured`,
   };
 }
 
@@ -140,7 +147,56 @@ function appliedStepCount(turn: ChatTurnResult): number {
  * Run the bounded fix loop. Never throws for harness/provider/tool
  * failures — those land in the verdict + diagnostics (see header).
  */
+const activeFixLoopStudios = new Set<string>();
+
+/** Normalize an evaluator return; null = malformed harness failure (AC-27). */
+function normalizeEvaluation(raw: unknown): EvidenceEvaluation | null {
+  if (typeof raw === "boolean") return { pass: raw };
+  if (raw !== null && typeof raw === "object" && !Array.isArray(raw)) {
+    const rec = raw as { pass?: unknown; actual?: unknown };
+    if (typeof rec.pass === "boolean") {
+      return { pass: rec.pass, ...(typeof rec.actual === "string" ? { actual: rec.actual } : {}) };
+    }
+  }
+  return null;
+}
+
+function snapshotEvidence(evidence: PlaytestEvidence): PlaytestEvidence {
+  return frozenEvidenceClone(evidence);
+}
+
+/**
+ * Run the bounded fix loop. One loop per studio at a time (AC-31):
+ * a concurrent second loop for the same studio ends ERROR coded.
+ */
 export async function runPlaytestFixLoop(
+  deps: FixLoopDeps,
+  input: FixLoopInput,
+): Promise<FixLoopResult> {
+  if (activeFixLoopStudios.has(input.studioId)) {
+    const diagnostic: Diagnostic = {
+      code: "PLAYTEST_ALREADY_RUNNING",
+      severity: "error",
+      message: `Playtest fix loop already running for studio_id "${input.studioId}".`,
+      hint: "Stop the running playtest session first, or wait for the active fix loop to finish; one fix loop per studio_id at a time.",
+    };
+    return {
+      verdict: "ERROR",
+      maxFixIterations: resolveCap(input.maxFixIterations),
+      fixIterationsUsed: 0,
+      iterations: [{ run: 1, verdict: "error", diagnostics: [diagnostic] }],
+      diagnostics: [diagnostic],
+    };
+  }
+  activeFixLoopStudios.add(input.studioId);
+  try {
+    return await runPlaytestFixLoopInner(deps, input);
+  } finally {
+    activeFixLoopStudios.delete(input.studioId);
+  }
+}
+
+async function runPlaytestFixLoopInner(
   deps: FixLoopDeps,
   input: FixLoopInput,
 ): Promise<FixLoopResult> {
@@ -174,16 +230,50 @@ export async function runPlaytestFixLoop(
     const session = started.session;
     lastSession = session;
 
-    const captured = await deps.controller.captureEvidence(session.id, { iteration: run });
+    let captured: PlaytestCaptureResult;
+    try {
+      captured = await deps.controller.captureEvidence(session.id, { iteration: run });
+    } catch (error) {
+      captured = {
+        ok: false,
+        session,
+        diagnostics: [{
+          code: "PLAYTEST_CAPTURE_FAILED",
+          severity: "error",
+          message: `Evidence capture threw for session ${session.id}: ${error instanceof Error ? error.message : String(error)}`,
+          hint: "This is a harness failure, not a playtest verdict. Check Studio is running in Play mode for the session's studio_id.",
+        }],
+      };
+    }
     if (!captured.ok || !captured.evidence) {
-      diagnostics.push(...captured.diagnostics);
+      const iterationDiagnostics: Diagnostic[] = [...captured.diagnostics];
+      let stopDiagnostic: Diagnostic | undefined;
+      try {
+        const stopped = await deps.controller.stop(session.id);
+        if (!stopped.ok) {
+          stopDiagnostic = stopped.diagnostic ?? {
+            code: "PLAYTEST_STOP_FAILED",
+            severity: "error",
+            message: `Stop failed for session ${session.id} after a failed capture.`,
+            hint: "The session is still marked running; retry stop once Studio is reachable again.",
+          };
+        }
+      } catch (error) {
+        stopDiagnostic = {
+          code: "PLAYTEST_STOP_FAILED",
+          severity: "error",
+          message: `Stop threw for session ${session.id} after a failed capture: ${error instanceof Error ? error.message : String(error)}`,
+          hint: "The session is still marked running; retry stop once Studio is reachable again.",
+        };
+      }
+      if (stopDiagnostic) iterationDiagnostics.push(stopDiagnostic);
+      diagnostics.push(...iterationDiagnostics);
       iterations.push({
         run,
         sessionId: session.id,
         verdict: "error",
-        diagnostics: captured.diagnostics,
+        diagnostics: iterationDiagnostics,
       });
-      await deps.controller.stop(session.id);
       return finish("ERROR");
     }
     const evidence = captured.evidence;
@@ -197,20 +287,60 @@ export async function runPlaytestFixLoop(
       iterations.push({
         run,
         sessionId: session.id,
-        evidence,
+        evidence: snapshotEvidence(evidence),
         verdict: "error",
         diagnostics: iterationDiagnostics,
       });
       return finish("ERROR");
     }
 
-    const raw = evaluate(evidence, input.expectedResult);
-    const evaluation: EvidenceEvaluation =
-      typeof raw === "boolean" ? { pass: raw } : raw;
+    const snap = snapshotEvidence(evidence);
+    // Half-failed evidence can never PASS or drive a fix (AC-29):
+    // a missing/malformed half is a harness ERROR, distinct wording
+    // from the zero-line control. This precedes cap exhaustion (AC-34).
+    const missingHalves: string[] = [];
+    if (evidence.consoleOk === false) missingHalves.push("console");
+    if (evidence.screenshotOk === false) missingHalves.push("screenshot");
+    if (missingHalves.length > 0) {
+      const actual =
+        missingHalves.map((h) => `${h} evidence missing or unusable (see diagnostics); the other half is retained`).join("; ") +
+        (evidence.screenshotOk === false ? "; screenshot half named in diagnostics" : "");
+      diagnostics.push(...iterationDiagnostics);
+      iterations.push({
+        run,
+        sessionId: session.id,
+        evidence: snap,
+        verdict: "error",
+        actual,
+        diagnostics: iterationDiagnostics,
+      });
+      return finish("ERROR");
+    }
+
+    const raw = evaluate(snap, input.expectedResult);
+    const evaluation = normalizeEvaluation(raw as unknown);
+    if (evaluation === null) {
+      const diagnostic: Diagnostic = {
+        code: "PLAYTEST_EVALUATOR_INVALID",
+        severity: "error",
+        message: `Evaluator returned a malformed/invalid result for run ${run}: expected a boolean or {pass: boolean}.`,
+        hint: "This is a harness failure, not a playtest verdict; fix the evaluator and re-run.",
+      };
+      diagnostics.push(diagnostic);
+      iterations.push({
+        run,
+        sessionId: session.id,
+        evidence: snap,
+        verdict: "error",
+        actual: diagnostic.message,
+        diagnostics: [...iterationDiagnostics, diagnostic],
+      });
+      return finish("ERROR");
+    }
     const record: FixLoopIteration = {
       run,
       sessionId: session.id,
-      evidence,
+      evidence: snap,
       verdict: evaluation.pass ? "pass" : "fail",
       ...(evaluation.actual ? { actual: evaluation.actual } : {}),
       diagnostics: iterationDiagnostics,
@@ -232,18 +362,31 @@ export async function runPlaytestFixLoop(
       return finish("EXHAUSTED");
     }
 
-    const turn = await runChatTurn({
-      prompt: buildFixPrompt(input, evidence),
-      provider: deps.provider,
-      gate: deps.gate,
-      executor: deps.executor,
-      studioId: input.studioId,
-      ...(deps.availableTools ? { availableTools: deps.availableTools } : {}),
-    });
+    deps.controller.setStudioStartBlocked(input.studioId, true);
+    let turn: ChatTurnResult;
+    try {
+      turn = await runChatTurn({
+        prompt: buildFixPrompt(input, snap),
+        provider: deps.provider,
+        gate: deps.gate,
+        executor: deps.executor,
+        studioId: input.studioId,
+        ...(deps.availableTools ? { availableTools: deps.availableTools } : {}),
+      });
+    } finally {
+      deps.controller.setStudioStartBlocked(input.studioId, false);
+    }
     record.fixTurn = turn;
     fixIterationsUsed += 1;
     diagnostics.push(...turn.diagnostics);
+    record.diagnostics.push(...turn.diagnostics);
     if (appliedStepCount(turn) === 0) {
+      const harnessCause = turn.diagnostics.find(
+        (d) => d.code === "PROVIDER_TURN_FAILED" || d.code === "CHAT_TURN_IN_PROGRESS",
+      );
+      if (harnessCause) {
+        return finish("ERROR");
+      }
       const diagnostic: Diagnostic = {
         code: "PLAYTEST_FIX_NOT_APPLIED",
         severity: "error",

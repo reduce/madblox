@@ -1,6 +1,6 @@
 import type { Diagnostic } from "../diagnostics";
 import { evaluateEvidenceHeuristic, type EvidenceEvaluation, type EvidenceEvaluator } from "./fixLoop";
-import type { PlaytestController, PlaytestEvidence, PlaytestSession } from "./session";
+import { frozenEvidenceClone, type PlaytestController, type PlaytestEvidence, type PlaytestSession } from "./session";
 
 /**
  * Multi-client playtest (issue #9): N concurrent single-client
@@ -53,13 +53,15 @@ export interface MultiClientRun {
   evidence: PlaytestEvidence[];
   evaluation?: EvidenceEvaluation;
   diagnostics: Diagnostic[];
+  /** True when a capture attempt after the latest evidence failed (AC-35 stale). */
+  evidenceStale?: boolean;
 }
 
 export interface MultiPlaytestRun {
   id: string;
   startedAt: string;
   clients: MultiClientRun[];
-  status: "running" | "stopped" | "mixed";
+  status: "running" | "stopped" | "mixed" | "failed";
   diagnostics: Diagnostic[];
 }
 
@@ -83,6 +85,8 @@ export interface MultiVerdictResult {
     clientId: string;
     studioId: string;
     sessionId?: string;
+    captureId?: string;
+    capturedAt?: string;
     verdict: MultiClientVerdict;
     actual?: string;
     evidenceCount: number;
@@ -178,39 +182,87 @@ export class MultiPlaytestController {
    * clients still start. `ok` is true when at least one client is
    * running.
    */
-  async startAll(specs: MultiClientSpec[]): Promise<MultiStartResult> {
+  async startAll(specs: MultiClientSpec[]) {
     const invalid = this.validateSpecs(specs);
-    if (invalid) return { ok: false, diagnostic: invalid };
+    if (invalid) return { ok: false, diagnostic: invalid } as MultiStartResult;
     this.seq += 1;
     const runId = `multi-${this.seq}`;
-    const clients: MultiClientRun[] = await Promise.all(
-      specs.map(async (spec) => {
-        const started = await this.controller.start({
-          studioId: spec.studioId,
-          ...(spec.scenario ? { scenario: spec.scenario } : {}),
-        });
-        const diagnostics: Diagnostic[] = started.diagnostic ? [started.diagnostic] : [];
-        return {
+    const settled = await Promise.allSettled(
+      specs.map(async (spec) => this.controller.start({
+        studioId: spec.studioId,
+        ...(spec.scenario ? { scenario: spec.scenario } : {}),
+      })),
+    );
+    const clients: MultiClientRun[] = [];
+    const thrown: { clientId: string; detail: string }[] = [];
+    settled.forEach((result, index) => {
+      const spec = specs[index] as MultiClientSpec;
+      if (result.status === "rejected") {
+        const detail = result.reason instanceof Error ? result.reason.message : String(result.reason);
+        thrown.push({ clientId: spec.clientId, detail });
+        clients.push({
           clientId: spec.clientId,
           studioId: spec.studioId,
           ...(spec.label ? { label: spec.label } : {}),
           ...(spec.scenario ? { scenario: spec.scenario } : {}),
-          ...(started.session?.id ? { sessionId: started.session.id } : {}),
-          status: started.ok && started.session?.status === "running" ? "running" : "failed",
+          status: "failed",
           evidence: [],
-          diagnostics,
-        } as MultiClientRun;
-      }),
-    );
+          diagnostics: [{
+            code: "MULTI_PARTIAL_START_FAILED",
+            severity: "error",
+            message: `Start threw for client ${spec.clientId} (studio_id "${spec.studioId}"): ${detail}`,
+            hint: "Fix the failing client start and retry the multi-client run.",
+          }],
+        });
+        return;
+      }
+      const started = result.value;
+      const diagnostics: Diagnostic[] = started.diagnostic ? [started.diagnostic] : [];
+      clients.push({
+        clientId: spec.clientId,
+        studioId: spec.studioId,
+        ...(spec.label ? { label: spec.label } : {}),
+        ...(spec.scenario ? { scenario: spec.scenario } : {}),
+        ...(started.session?.id ? { sessionId: started.session.id } : {}),
+        status: started.ok && started.session?.status === "running" ? "running" : "failed",
+        evidence: [],
+        diagnostics,
+      } as MultiClientRun);
+    });
+    let diagnostic: Diagnostic | undefined;
+    if (thrown.length > 0) {
+      diagnostic = {
+        code: "MULTI_PARTIAL_START_FAILED",
+        severity: "error",
+        message: `Multi-client start failed for client(s) ${thrown.map((t) => t.clientId).join(", ")}: ${thrown.map((t) => `${t.clientId}: ${t.detail}`).join("; ")}. Already-started clients were stopped (rolled back).`,
+        hint: "Fix the failing client start and retry; no client from this partial start is left running.",
+      };
+      for (const client of clients) {
+        if (!client.sessionId || client.status !== "running") continue;
+        try {
+          const stopped = await this.controller.stop(client.sessionId);
+          if (stopped.ok) client.status = "stopped";
+          else if (stopped.diagnostic) client.diagnostics.push(stopped.diagnostic);
+        } catch (error) {
+          const detail = error instanceof Error ? error.message : String(error);
+          client.diagnostics.push({
+            code: "PLAYTEST_STOP_FAILED",
+            severity: "error",
+            message: `Rollback stop threw for client ${client.clientId}: ${detail}`,
+            hint: "The client session may still be running; stop it by session id once Studio is reachable.",
+          });
+        }
+      }
+    }
     const run: MultiPlaytestRun = {
       id: runId,
       startedAt: new Date().toISOString(),
       clients,
-      status: clients.some((c) => c.status === "running") ? "running" : "stopped",
-      diagnostics: clients.flatMap((c) => c.diagnostics),
+      status: this.runStatus(clients),
+      diagnostics: [...clients.flatMap((c) => c.diagnostics), ...(diagnostic ? [diagnostic] : [])],
     };
     this.runs.set(runId, run);
-    return { ok: clients.some((c) => c.status === "running"), run };
+    return { ok: !diagnostic && clients.some((c) => c.status === "running"), run, ...(diagnostic ? { diagnostic } : {}) } as MultiStartResult;
   }
 
   /**
@@ -234,7 +286,12 @@ export class MultiPlaytestController {
         }
         const captured = await this.controller.captureEvidence(client.sessionId);
         client.diagnostics.push(...captured.diagnostics);
-        if (captured.ok && captured.evidence) client.evidence.push(captured.evidence);
+        if (captured.ok && captured.evidence) {
+          client.evidence.push(captured.evidence);
+          client.evidenceStale = false;
+        } else if (client.evidence.length > 0) {
+          client.evidenceStale = true;
+        }
       }),
     );
     return { ok: true, run };
@@ -256,10 +313,15 @@ export class MultiPlaytestController {
     return { ok: true, run };
   }
 
-  private refreshRunStatus(run: MultiPlaytestRun): MultiPlaytestRun["status"] {
-    const anyRunning = run.clients.some((c) => c.status === "running");
-    const anyStopped = run.clients.some((c) => c.status === "stopped");
+  private runStatus(clients: MultiClientRun[]): MultiPlaytestRun["status"] {
+    const anyRunning = clients.some((c) => c.status === "running");
+    const anyStopped = clients.some((c) => c.status === "stopped");
+    if (!anyRunning && clients.length > 0 && clients.every((c) => c.status === "failed")) return "failed";
     return anyRunning && anyStopped ? "mixed" : anyRunning ? "running" : "stopped";
+  }
+
+  private refreshRunStatus(run: MultiPlaytestRun): MultiPlaytestRun["status"] {
+    return this.runStatus(run.clients);
   }
 
   /**
@@ -269,6 +331,7 @@ export class MultiPlaytestController {
   computeVerdict(runId: string, evaluate?: EvidenceEvaluator, expectedResult = ""): MultiVerdictResult | { diagnostic: Diagnostic } {
     const run = this.runs.get(runId);
     if (!run) return { diagnostic: this.runNotFound(runId) };
+    const extraDiagnostics: Diagnostic[] = [];
     const perClient = run.clients.map((client) => {
       const latest = client.evidence[client.evidence.length - 1];
       if (!client.sessionId || !latest) {
@@ -280,11 +343,68 @@ export class MultiPlaytestController {
           evidenceCount: client.evidence.length,
         };
       }
-      const judged = evaluate ? evaluate(latest, expectedResult) : evaluateEvidenceHeuristic(latest);
-      const evaluation: EvidenceEvaluation = typeof judged === "boolean" ? { pass: judged } : judged;
+      const identity = { captureId: latest.captureId, capturedAt: latest.capturedAt };
+      if (client.evidenceStale || latest.sessionId !== client.sessionId) {
+        const actual = `stale evidence: latest capture failed or belongs to another session; judged capture ${latest.captureId} at ${latest.capturedAt} is stale`;
+        return {
+          clientId: client.clientId, studioId: client.studioId, sessionId: client.sessionId,
+          ...identity,
+          verdict: "error" as MultiClientVerdict,
+          actual,
+          evidenceCount: client.evidence.length,
+        };
+      }
+      let evaluation: EvidenceEvaluation | null = null;
+      try {
+        const judgedEvidence = frozenEvidenceClone(latest);
+        const judged = evaluate ? evaluate(judgedEvidence, expectedResult) : evaluateEvidenceHeuristic(judgedEvidence);
+        if (typeof judged === "boolean") evaluation = { pass: judged };
+        else if (judged !== null && typeof judged === "object" && !Array.isArray(judged) && typeof (judged as { pass?: unknown }).pass === "boolean") evaluation = judged as EvidenceEvaluation;
+      } catch (error) {
+        const detail = error instanceof Error ? error.message : String(error);
+        extraDiagnostics.push({
+          code: "MULTI_EVALUATOR_FAILED",
+          severity: "error",
+          message: `Evaluator threw for client ${client.clientId}: ${detail}`,
+          hint: "This is a harness failure, not a playtest verdict; fix the evaluator and re-run.",
+        });
+        return {
+          clientId: client.clientId, studioId: client.studioId, sessionId: client.sessionId,
+          ...identity,
+          verdict: "error" as MultiClientVerdict,
+          actual: `evaluator threw: ${detail}`,
+          evidenceCount: client.evidence.length,
+        };
+      }
+      if (evaluation === null) {
+        extraDiagnostics.push({
+          code: "MULTI_EVALUATOR_INVALID",
+          severity: "error",
+          message: `Evaluator returned a malformed/invalid result for client ${client.clientId}.`,
+          hint: "This is a harness failure, not a playtest verdict; fix the evaluator and re-run.",
+        });
+        return {
+          clientId: client.clientId, studioId: client.studioId, sessionId: client.sessionId,
+          ...identity,
+          verdict: "error" as MultiClientVerdict,
+          actual: "evaluator returned a malformed/invalid result",
+          evidenceCount: client.evidence.length,
+        };
+      }
+      // A half-failed latest capture can never pass (AC-29/35).
+      if (latest.consoleOk === false || latest.screenshotOk === false) {
+        return {
+          clientId: client.clientId, studioId: client.studioId, sessionId: client.sessionId,
+          ...identity,
+          verdict: "error" as MultiClientVerdict,
+          actual: "latest capture is partial (missing console or screenshot half); cannot pass",
+          evidenceCount: client.evidence.length,
+        };
+      }
       client.evaluation = evaluation;
       return {
         clientId: client.clientId, studioId: client.studioId, sessionId: client.sessionId,
+        ...identity,
         verdict: (evaluation.pass ? "pass" : "fail") as MultiClientVerdict,
         ...(evaluation.actual ? { actual: evaluation.actual } : {}),
         evidenceCount: client.evidence.length,
@@ -296,7 +416,7 @@ export class MultiPlaytestController {
     const verdict: MultiVerdict = errored > 0 ? "ERROR" : failed > 0 ? "FAIL" : "PASS";
     const result: MultiVerdictResult = {
       runId, verdict, total: perClient.length, passed, failed, errored,
-      perClient, text: "", diagnostics: [...run.diagnostics],
+      perClient, text: "", diagnostics: [...run.diagnostics, ...extraDiagnostics],
     };
     result.text = multiVerdictToContextText(result);
     return result;
@@ -322,10 +442,24 @@ export async function runMultiPlaytest(
   if (!started.run) return { diagnostic: started.diagnostic as Diagnostic };
   const run = started.run;
   await multi.captureAll(run.id);
-  const judged = multi.computeVerdict(run.id, input.evaluate, input.expectedResult ?? "");
-  await multi.stopAll(run.id);
-  return {
-    run,
-    ...("diagnostic" in judged ? { diagnostic: judged.diagnostic } : { verdict: judged }),
-  };
+  try {
+    const judged = multi.computeVerdict(run.id, input.evaluate, input.expectedResult ?? "");
+    return {
+      run,
+      ...("diagnostic" in judged ? { diagnostic: judged.diagnostic } : { verdict: judged }),
+    };
+  } catch (error) {
+    const detail = error instanceof Error ? error.message : String(error);
+    return {
+      run,
+      diagnostic: {
+        code: "MULTI_EVALUATOR_FAILED",
+        severity: "error" as const,
+        message: `Evaluator failed in multi playtest: ${detail}`,
+        hint: "This is a harness failure, not a playtest verdict; fix the evaluator and re-run.",
+      },
+    };
+  } finally {
+    await multi.stopAll(run.id);
+  }
 }
