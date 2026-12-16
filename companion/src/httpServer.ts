@@ -501,11 +501,13 @@ export async function startBrokerHttpServer(
 
   const sendPlaytestDiagnostic = (res: ServerResponse, diagnostic: Diagnostic): void => {
     const status =
-      diagnostic.code === "UNKNOWN_STUDIO_ID" || diagnostic.code === "PLAYTEST_SESSION_NOT_FOUND" || diagnostic.code === "MULTI_PLAYTEST_RUN_NOT_FOUND"
-        ? 404
-        : diagnostic.code.startsWith("TOOL_")
-          ? 403
-          : 502;
+      diagnostic.code === "PLAYTEST_ITERATION_INVALID" || diagnostic.code === "PLAYTEST_ITERATION_DUPLICATE"
+        ? 400
+        : diagnostic.code === "UNKNOWN_STUDIO_ID" || diagnostic.code === "PLAYTEST_SESSION_NOT_FOUND" || diagnostic.code === "MULTI_PLAYTEST_RUN_NOT_FOUND"
+          ? 404
+          : diagnostic.code.startsWith("TOOL_")
+            ? 403
+            : 502;
     sendErrorDiagnostic(res, status, diagnostic);
   };
 
@@ -737,7 +739,17 @@ export async function startBrokerHttpServer(
       if (method === "POST" && route === "/playtest/start") {
         const body = await readJsonBody(req, bodyTimeoutMs);
         const rec = body !== null && typeof body === "object" ? (body as AnyRecord) : {};
+        const hasExplicitStudio = "studioId" in rec || "studio_id" in rec;
         const studioRaw = rec.studioId ?? rec.studio_id;
+        if (hasExplicitStudio && (typeof studioRaw !== "string" || studioRaw.trim().length === 0)) {
+          sendErrorDiagnostic(res, 400, {
+            code: "UNKNOWN_STUDIO_ID",
+            severity: "error",
+            message: "Playtest requires a non-empty studio_id.",
+            hint: "List sessions (GET /sessions or list_roblox_studios), select one, then start the playtest against that studio_id; never guess an id.",
+          });
+          return;
+        }
         const studioId =
           typeof studioRaw === "string" && studioRaw.trim().length > 0
             ? studioRaw.trim()
@@ -812,7 +824,7 @@ export async function startBrokerHttpServer(
         const captured = await playtest.captureEvidence(sessionRaw, {
           ...(typeof rec.captureId === "string" ? { captureId: rec.captureId } : {}),
           ...(typeof rec.capture_id === "string" ? { captureId: rec.capture_id } : {}),
-          ...(typeof rec.iteration === "number" ? { iteration: rec.iteration } : {}),
+          ...("iteration" in rec ? { iteration: rec.iteration as number } : {}),
         });
         if (!captured.ok || !captured.evidence) {
           const diagnostic =
